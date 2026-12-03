@@ -1,13 +1,14 @@
 import {
   AUDIO_MODEL,
   AUDIO_VOICE,
+  AUDIO_LANGUAGE_CODE,
   AUDIO_SAMPLE_RATE,
   AUDIO_MAX_CHARS,
   AUDIO_CHUNK_CHARS,
 } from '../utils/constants';
 import { base64ToBytes, concatBytes, pcmToWav } from '../utils/audio';
 
-// gemini-2.5-flash-native-audio-latest is a Live API model — reachable only over a
+// Gemini 4 Live is a Live API model — reachable only over a
 // WebSocket (BidiGenerateContent), NOT the generateContent REST endpoint the rest of
 // the code uses. Cloudflare Workers support outbound client WebSockets via
 // fetch(url, { headers: { Upgrade: 'websocket' } }) → response.webSocket.accept().
@@ -37,7 +38,7 @@ const GENERATION_TIMEOUT_MS = 30000;
 // Persian, informal reading + delivery guidance and pronunciation guidance so the TTS
 // says abbreviations and English tech terms correctly instead of spelling them out or
 // translating them. Each chunk is read as a separate turn, so these rules apply per chunk.
-const SYSTEM_INSTRUCTION = `این متن خبری فارسی رو با لحن صمیمی، دوستانه و محاوره‌ای بخون، انگار داری برای یه دوست تعریف می‌کنی.
+const SYSTEM_INSTRUCTION = `این متن خبری رو با صدای یک گویندهٔ مرد، به فارسی محاوره‌ای ایران و با لهجهٔ طبیعی تهرانی بخون. لحن صمیمی و دوستانه باشه، انگار داری برای یه دوست تعریف می‌کنی.
 
 نحوه‌ی خوندن:
 - تند و پرانرژی بخون، با ریتم سریع؛ کش نده و آروم نخون. هدف اینه که متن رو در زمان کمتر و با کلمات بیشتر در دقیقه بخونی.
@@ -294,6 +295,7 @@ function runSession(ws: WebSocket, text: string): Promise<Uint8Array | null> {
           generationConfig: {
             responseModalities: ['AUDIO'],
             speechConfig: {
+              languageCode: AUDIO_LANGUAGE_CODE,
               voiceConfig: { prebuiltVoiceConfig: { voiceName: AUDIO_VOICE } },
             },
           },
