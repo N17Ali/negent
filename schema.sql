@@ -57,3 +57,89 @@ CREATE TABLE IF NOT EXISTS delivery_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_delivery_log_article ON delivery_log(article_id, chat_id);
+
+CREATE TABLE IF NOT EXISTS article_audit (
+  id INTEGER PRIMARY KEY,
+  url TEXT NOT NULL,
+  title TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  observed_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_article_audit_url ON article_audit(url, observed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_article_audit_age ON article_audit(observed_at);
+
+CREATE TRIGGER IF NOT EXISTS audit_article_insert AFTER INSERT ON articles
+BEGIN
+  INSERT INTO article_audit (url, title, stage) VALUES (NEW.url, NEW.title, NEW.status);
+END;
+
+CREATE TRIGGER IF NOT EXISTS audit_article_transition AFTER UPDATE OF status, delivered ON articles
+WHEN NEW.status <> OLD.status OR NEW.delivered <> OLD.delivered
+BEGIN
+  INSERT INTO article_audit (url, title, stage)
+  VALUES (NEW.url, NEW.title, CASE WHEN NEW.delivered > OLD.delivered THEN 'delivered' ELSE NEW.status END);
+END;
+
+CREATE TABLE IF NOT EXISTS bulletin_stories (
+  article_id INTEGER PRIMARY KEY,
+  title TEXT NOT NULL,
+  url TEXT NOT NULL,
+  summary_fa TEXT NOT NULL,
+  source_excerpt TEXT,
+  selected_at TEXT NOT NULL,
+  relevance_score INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bulletin_stories_selected ON bulletin_stories(selected_at);
+
+CREATE TRIGGER IF NOT EXISTS snapshot_bulletin_story AFTER UPDATE OF status ON articles
+WHEN NEW.status = 'done' AND OLD.status <> 'done' AND NEW.summary_fa IS NOT NULL
+BEGIN
+  INSERT OR IGNORE INTO bulletin_stories
+    (article_id, title, url, summary_fa, source_excerpt, selected_at, relevance_score)
+  VALUES (NEW.id, NEW.title, NEW.url, NEW.summary_fa, NEW.content_snippet,
+          COALESCE(OLD.processed_at, NEW.processed_at, datetime('now')), COALESCE(NEW.relevance_score, 0));
+END;
+
+CREATE TABLE IF NOT EXISTS bulletin_editions (
+  edition_day TEXT PRIMARY KEY,
+  cutoff_at TEXT NOT NULL,
+  story_ids TEXT NOT NULL,
+  script TEXT,
+  claimed_at TEXT NOT NULL DEFAULT (datetime('now')),
+  attempts INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS bulletin_audio (
+  edition_day TEXT NOT NULL,
+  chunk_index INTEGER NOT NULL,
+  part_index INTEGER NOT NULL,
+  pcm BLOB NOT NULL,
+  PRIMARY KEY (edition_day, chunk_index, part_index)
+);
+
+CREATE TABLE IF NOT EXISTS bulletin_deliveries (
+  edition_day TEXT NOT NULL,
+  chat_id INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  PRIMARY KEY (edition_day, chat_id)
+);
+
+CREATE TABLE IF NOT EXISTS article_translations (
+  url TEXT PRIMARY KEY,
+  sections TEXT,
+  next_section INTEGER NOT NULL DEFAULT 0,
+  translated TEXT NOT NULL DEFAULT '',
+  document TEXT,
+  error_count INTEGER NOT NULL DEFAULT 0,
+  claimed_at TEXT,
+  failed INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS translation_requests (
+  url TEXT NOT NULL,
+  chat_id INTEGER NOT NULL,
+  message_id INTEGER,
+  PRIMARY KEY (url, chat_id)
+);

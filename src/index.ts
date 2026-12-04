@@ -6,6 +6,7 @@ import { getCronHandler } from './utils/cronRegistry';
 import './cron/fetch';
 import './cron/select';
 import './cron/deliver';
+import './cron/bulletin';
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -79,6 +80,6 @@ export default {
       console.warn(`unknown cron expression: "${event.cron}"`);
       return;
     }
-    await handler(env);
+    await handler(env, false, event.scheduledTime);
   },
 };

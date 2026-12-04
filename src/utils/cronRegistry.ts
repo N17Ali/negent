@@ -1,6 +1,6 @@
 import { Env } from '../types';
 
-type CronHandler = (env: Env, force?: boolean) => Promise<void | boolean>;
+type CronHandler = (env: Env, force?: boolean, scheduledTime?: number) => Promise<void | boolean>;
 
 const registry = new Map<string, CronHandler>();
 

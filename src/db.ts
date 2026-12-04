@@ -29,6 +29,32 @@ export interface ArticleInsert {
   publishedAt: string | null;
 }
 
+export function getArticleAudit(db: D1Database, url: string) {
+  return db.prepare(
+    `SELECT title, stage, observed_at FROM article_audit
+     WHERE url = ? ORDER BY observed_at DESC, id DESC LIMIT 10`
+  ).bind(url).all<{ title: string; stage: string; observed_at: string }>();
+}
+
+export function pruneArticleAudit(db: D1Database) {
+  return db.batch([
+    db.prepare("DELETE FROM article_audit WHERE observed_at < datetime('now', '-7 days')"),
+    db.prepare("DELETE FROM bulletin_stories WHERE selected_at < datetime('now', '-7 days')"),
+    db.prepare("DELETE FROM bulletin_audio WHERE edition_day < date('now', '+210 minutes', '-1 day')"),
+    db.prepare("DELETE FROM bulletin_deliveries WHERE edition_day < date('now', '+210 minutes', '-7 days')"),
+    db.prepare("DELETE FROM bulletin_editions WHERE edition_day < date('now', '+210 minutes', '-7 days')"),
+  ]);
+}
+
+export async function recordFilteredArticles(db: D1Database, items: { link: string; title: string }[]) {
+  if (!items.length) return;
+  await db.batch(items.map(({ link, title }) => db.prepare(
+    `INSERT INTO article_audit (url, title, stage)
+     SELECT ?, ?, 'keyword_filtered'
+     WHERE NOT EXISTS (SELECT 1 FROM article_audit WHERE url = ? AND stage = 'keyword_filtered')`
+  ).bind(link, title.slice(0, 250), link)));
+}
+
 export function batchInsertArticles(
   db: D1Database,
   articles: ArticleInsert[]
@@ -85,7 +111,7 @@ function updateStatusByIds(db: D1Database, ids: number[], status: string) {
   const statements = chunk(ids, D1_MAX_VARS).map((group) =>
     db
       .prepare(
-        `UPDATE articles SET status = ? WHERE id IN (${group.map(() => '?').join(',')})`
+        `UPDATE articles SET status = ? WHERE status = 'raw' AND id IN (${group.map(() => '?').join(',')})`
       )
       .bind(status, ...group)
   );
@@ -108,7 +134,8 @@ export function getSelectedArticles(db: D1Database) {
        FROM articles a
        JOIN sources s ON a.source_id = s.id
        WHERE a.status = 'selected'
-       ORDER BY a.fetched_at ASC`
+       ORDER BY a.fetched_at ASC, a.id ASC
+       LIMIT 3`
     )
     .all<SelectedArticle & { source_name: string }>();
 }
@@ -121,6 +148,15 @@ export function lockArticle(db: D1Database, articleId: number) {
     )
     .bind(articleId)
     .run();
+}
+
+export function requeueInterruptedArticles(db: D1Database) {
+  return db.prepare(
+    `UPDATE articles
+     SET status = 'selected', retry_count = retry_count + CASE WHEN status = 'processing' THEN 1 ELSE 0 END
+     WHERE status IN ('failed', 'processing') AND retry_count < 2
+       AND processed_at < datetime('now', '-45 minutes')`
+  ).run();
 }
 
 export function markArticleDone(
@@ -166,15 +202,15 @@ export function getUndeliveredArticles(db: D1Database, limit: number) {
     .all<DeliverableArticle>();
 }
 
-export function getRecentDeliveredTitles(db: D1Database, limit: number) {
+export function getRecentStoryTitles(db: D1Database, limit: number) {
   return db
     .prepare(
       `SELECT title FROM (
-         SELECT title, MAX(delivered_at) AS max_delivered_at
+         SELECT title, MAX(COALESCE(delivered_at, processed_at, fetched_at)) AS latest_at
          FROM articles
-         WHERE delivered = 1
+         WHERE status IN ('selected', 'processing', 'done')
          GROUP BY title
-       ) ORDER BY max_delivered_at DESC LIMIT ?`
+       ) ORDER BY latest_at DESC LIMIT ?`
     )
     .bind(limit)
     .all<{ title: string }>();

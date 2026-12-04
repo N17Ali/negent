@@ -24,7 +24,7 @@ export const RECENT_DELIVERED_TITLES = 50;
 // if this fails. Flip SEND_AUDIO to false to disable without touching the pipeline.
 export const SEND_AUDIO = true;
 export const AUDIO_MODEL = 'gemini-4-live';
-export const AUDIO_VOICE = 'Fenrir'; // upbeat male voice
+export const AUDIO_VOICE = 'Charon'; // Informative preset for news narration.
 export const AUDIO_LANGUAGE_CODE = 'fa';
 export const AUDIO_SAMPLE_RATE = 24000; // Live API returns 16-bit mono PCM at 24kHz
 export const AUDIO_MAX_CHARS = 1500; // hard cap on total text read aloud. On the free Workers
@@ -54,6 +54,7 @@ export const RELEVANT_KEYWORDS: Record<string, string[]> = {
     'react', 'vue', 'angular', 'svelte', 'python', 'javascript',
     'typescript', 'rust', 'golang', 'java ', 'c++', 'c#', 'php', 'ruby',
     'node.js', 'deno', 'bun', 'framework', 'library', 'github', 'gitlab',
+    'laravel', 'django', 'next.js', 'ruby on rails', 'asp.net',
     'docker', 'kubernetes', 'ci/cd', 'devops', 'serverless', 'microservice',
     'sql', 'nosql', 'database', 'compiler', 'webpack', 'vite', 'npm',
     'pnpm', 'yarn', 'debugging', 'vulnerability', 'cve', 'patched',

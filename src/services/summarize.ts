@@ -29,11 +29,11 @@ async function callModel(
 ): Promise<GeminiResult> {
   const prompt = buildPrompt(title, content, sourceName);
   const systemInstruction = buildSystemInstruction();
-  const url = buildGeminiUrl(model, apiKey);
+  const url = buildGeminiUrl(model);
   const body = buildGeminiBody(prompt, 0.3, 8192, 'application/json', systemInstruction);
   const retry: RetryOptions = { ...RETRY, label: model };
 
-  return callAndParse(url, body, parseResult, 'Gemini', retry);
+  return callAndParse(url, apiKey, body, parseResult, 'Gemini', retry);
 }
 
 function buildSystemInstruction(): string {
@@ -53,6 +53,8 @@ function buildSystemInstruction(): string {
 - If you're running out of room in the summary, write FEWER paragraphs rather than cutting one off — a complete 2-paragraph summary beats a truncated 4-paragraph one.
 
 ## Full translation ("full_fa") — this is what gets read aloud
+
+- Add Persian diacritics (َ ُ ِ ّ ً ٌ ٍ) only where they disambiguate spoken words, such as بُحرانی and حُفره.
 
 - Produce a faithful Persian rendering of the article, but keep "full_fa" UNDER ${AUDIO_MAX_CHARS} characters. It is spoken aloud and the voice budget is limited, so this is a hard cap.
 - ALWAYS finish the final sentence. Never stop mid-sentence or mid-word — if you're approaching the ${AUDIO_MAX_CHARS}-character limit, wrap up the current thought and end cleanly rather than cutting off.

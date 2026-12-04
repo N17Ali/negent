@@ -11,6 +11,7 @@
     "migrate:remote": "wrangler d1 execute negent-db --remote --file=migration_001_category_score.sql",
     "migrate:002:local": "wrangler d1 execute negent-db --local --file=migration_002_full_fa.sql",
     "migrate:002:remote": "wrangler d1 execute negent-db --remote --file=migration_002_full_fa.sql",
+    "migrate:006:remote": "wrangler d1 execute negent-db --remote --file=migration_006_translation_reply.sql",
     "seed:local": "wrangler d1 execute negent-db --local --file=seed.sql",
     "seed:remote": "wrangler d1 execute negent-db --remote --file=seed.sql",
     "cleanup:remote": "wrangler d1 execute negent-db --remote --command \"DELETE FROM delivery_log WHERE article_id IN (SELECT id FROM articles WHERE fetched_at < datetime('now', '-48 hours') AND (status IN ('done', 'failed') OR delivered = 1)); DELETE FROM articles WHERE fetched_at < datetime('now', '-48 hours') AND (status IN ('done', 'failed') OR delivered = 1)\"",
@@ -23,7 +24,7 @@
     "@cloudflare/workers-types": "^4.20241106.0",
     "typescript": "^5.6.0",
     "vitest": "^4.1.9",
-    "wrangler": "^4.107.0"
+    "wrangler": "^4.171.0"
   },
   "allowScripts": {
     "workerd@1.20260701.1": true,

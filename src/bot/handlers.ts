@@ -5,6 +5,7 @@ import {
   unsubscribe,
   isAdmin,
   getAllSources,
+  getArticleAudit,
 } from '../db';
 import { D1Result } from '@cloudflare/workers-types';
 
@@ -47,6 +48,28 @@ export async function handleSources(chatId: number, env: Env): Promise<void> {
     '📡 <b>منابع خبری:</b>\n\n' + list,
     env.BOT_TOKEN
   );
+}
+
+export async function handleMissed(chatId: number, input: string, env: Env): Promise<void> {
+  const admin = await isAdmin(env.DB, chatId);
+  if (!admin?.is_admin) return;
+
+  let url: URL;
+  try {
+    url = new URL(input);
+    if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Unsupported URL');
+  } catch {
+    await sendMessage(chatId, 'لینک خبر رو بعد از /missed بفرست.', env.BOT_TOKEN);
+    return;
+  }
+
+  const { results } = await getArticleAudit(env.DB, url.href);
+  if (!results.length) {
+    await sendMessage(chatId, 'برای این لینک سابقه‌ای پیدا نکردم.', env.BOT_TOKEN);
+    return;
+  }
+  const history = results.map((event) => `${event.observed_at} UTC · ${escapeHtml(event.stage)}`).join('\n');
+  await sendMessage(chatId, `<b>${escapeHtml(results[0].title.slice(0, 250))}</b>\n${history}`, env.BOT_TOKEN);
 }
 
 export async function handleStatus(chatId: number, env: Env): Promise<void> {

@@ -34,21 +34,23 @@ const WS_URL =
 // one article per cron tick (cron/deliver.ts), so a whole article stays well within limits.
 const CONNECT_TIMEOUT_MS = 10000;
 const GENERATION_TIMEOUT_MS = 30000;
+const MAX_SESSION_MS = 75_000;
 
 // Persian, informal reading + delivery guidance and pronunciation guidance so the TTS
 // says abbreviations and English tech terms correctly instead of spelling them out or
 // translating them. Each chunk is read as a separate turn, so these rules apply per chunk.
-const SYSTEM_INSTRUCTION = `این متن خبری رو با صدای یک گویندهٔ مرد، به فارسی محاوره‌ای ایران و با لهجهٔ طبیعی تهرانی بخون. لحن صمیمی و دوستانه باشه، انگار داری برای یه دوست تعریف می‌کنی.
+const SYSTEM_INSTRUCTION = `این متن خبری رو با صدای یک گوینده مرد، به فارسی محاوره‌ای ایران و با لهجه طبیعی تهرانی بخون. لحن صمیمی و دوستانه باشه، انگار داری برای یه دوست تعریف می‌کنی.
 
 نحوه‌ی خوندن:
-- تند و پرانرژی بخون، با ریتم سریع؛ کش نده و آروم نخون. هدف اینه که متن رو در زمان کمتر و با کلمات بیشتر در دقیقه بخونی.
-- طبیعی و روان بخون، ولی سریع.
-- مکث‌ها رو کوتاه نگه دار.
+- با سرعت معمول گفت‌وگو، آرام و روان بخون. لحن خبری گرم و طبیعی باشه.
+- بعد از جمله‌ها و موقع عوض شدن موضوع، مکث طبیعی داشته باش.
 - روی ایده‌های مهم تأکید بذار.
 - خلاصه نکن؛ چیزی به متن اضافه یا کم نکن.
 - کل متن رو تا آخر و کامل بخون.
 
 راهنمای تلفظ:
+- حرکت‌های فارسی رو رعایت کن. «بُحرانی» و «بُحران» با ضمّه روی ب، و «حُفره» با ضمّه روی ح خونده می‌شن.
+- فقط متن همین بخش رو بخون. بعد از آخرین کلمه فوراً ساکت شو. هیچ توضیح، جمله اضافه، خداحافظی یا افکت صوتی تولید نکن.
 - مخفف‌ها رو حرف‌به‌حرف فارسی بخون: CPU را «سی پی یو»، GPU را «جی پی یو»، API را «ای پی آی»، JSON را «جِی‌سان»، SQL را «اس کیو ال»، URL را «یو آر ال»، AI را «ای آی»، LLM را «ال ال ام».
 - اصطلاح‌های فنی انگلیسی رو به انگلیسی و با تلفظ درست بخون، ترجمه‌شون نکن: Kubernetes, Docker, Go, Redis, PostgreSQL, TypeScript, JavaScript, React, Python, Rust, GitHub, Linux, API.
 - اعداد و نسخه‌ها رو طبیعی و واضح و به انگلیسی بخون.`;
@@ -156,7 +158,7 @@ export function chunkText(text: string, maxChars: number): string[] {
 }
 
 /** Run one WebSocket session and return the concatenated PCM for `text`, or null. */
-async function synthesizeChunk(text: string, apiKey: string): Promise<Uint8Array | null> {
+export async function synthesizeChunk(text: string, apiKey: string): Promise<Uint8Array | null> {
   let ws: WebSocket;
   try {
     console.log(`tts: connecting to Live API...`);
@@ -177,7 +179,7 @@ async function synthesizeChunk(text: string, apiKey: string): Promise<Uint8Array
   }
 
   try {
-    return await runSession(ws, text);
+    return await runSession(ws, prepareNarrationText(text));
   } catch (err) {
     console.error('tts: session failed:', err instanceof Error ? err.message : err);
     try {
@@ -187,15 +189,26 @@ async function synthesizeChunk(text: string, apiKey: string): Promise<Uint8Array
   }
 }
 
+export function prepareNarrationText(text: string): string {
+  return text.replace(/(?<![\p{L}\p{M}])ب[َُِ]?حران(?![\p{L}\p{M}])(?!‌)/gu, 'بُحران')
+    .replace(/(?<![\p{L}\p{M}])ب[َُِ]?حرانی(?![\p{L}\p{M}])/gu, 'بُحرانی')
+    .replace(/(?<![\p{L}\p{M}])ح[َُِ]?فره/gu, 'حُفره');
+}
+
 function runSession(ws: WebSocket, text: string): Promise<Uint8Array | null> {
   return new Promise((resolve, reject) => {
     const pcmChunks: Uint8Array[] = [];
     let setupDone = false;
     let settled = false;
 
-    const timer = setTimeout(() => {
-      fail(new Error('generation timeout'));
-    }, GENERATION_TIMEOUT_MS);
+    const hardDeadline = setTimeout(() => fail(new Error('session deadline exceeded')), MAX_SESSION_MS);
+    let idleTimer: ReturnType<typeof setTimeout>;
+    function resetAudioTimeout() {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        fail(new Error(`audio idle timeout after ${pcmChunks.length} audio frames`));
+      }, GENERATION_TIMEOUT_MS);
+    }
     const connectTimer = setTimeout(() => {
       if (!setupDone) fail(new Error('setup timeout'));
     }, CONNECT_TIMEOUT_MS);
@@ -203,7 +216,8 @@ function runSession(ws: WebSocket, text: string): Promise<Uint8Array | null> {
     function finish() {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimeout(hardDeadline);
+      clearTimeout(idleTimer);
       clearTimeout(connectTimer);
       try {
         ws.close();
@@ -215,7 +229,8 @@ function runSession(ws: WebSocket, text: string): Promise<Uint8Array | null> {
     function fail(err: Error) {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimeout(hardDeadline);
+      clearTimeout(idleTimer);
       clearTimeout(connectTimer);
       try {
         ws.close();
@@ -239,6 +254,7 @@ function runSession(ws: WebSocket, text: string): Promise<Uint8Array | null> {
       if (msg.setupComplete) {
         setupDone = true;
         clearTimeout(connectTimer);
+        resetAudioTimeout();
         console.log(`tts: setup complete, sending text turn`);
         ws.send(
           JSON.stringify({
@@ -255,18 +271,18 @@ function runSession(ws: WebSocket, text: string): Promise<Uint8Array | null> {
       if (Array.isArray(parts)) {
         for (const p of parts) {
           const data = p?.inlineData?.data;
-          if (data) pcmChunks.push(base64ToBytes(data));
+          if (data) {
+            pcmChunks.push(base64ToBytes(data));
+            resetAudioTimeout();
+          }
         }
       }
 
       const done = msg.serverContent?.turnComplete || msg.serverContent?.generationComplete;
 
-      // Surface any frame that carries neither audio nor a turn signal — this is where
-      // the Live API reports setup/argument errors (e.g. bad voice name) that would
-      // otherwise vanish, leaving us with a silent empty result.
-      const hadAudio = Array.isArray(parts) && parts.some((p: any) => p?.inlineData?.data);
-      if (!done && !hadAudio && !msg.serverContent?.modelTurn) {
-        console.warn(`tts: unexpected server frame: ${raw.slice(0, 500)}`);
+      if (msg.error) {
+        fail(new Error(`Live API error (code ${msg.error.code ?? 'unknown'})`));
+        return;
       }
 
       if (done) {

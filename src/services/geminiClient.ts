@@ -13,8 +13,8 @@ export interface RetryOptions {
   retryableStatus?: Set<number>;
 }
 
-export function buildGeminiUrl(model: string, apiKey: string): string {
-  return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+export function buildGeminiUrl(model: string): string {
+  return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 }
 
 export function buildGeminiBody(
@@ -34,10 +34,10 @@ export function buildGeminiBody(
   return JSON.stringify(body);
 }
 
-async function callGeminiHttp(url: string, body: string, errorLabel: string): Promise<string> {
+async function callGeminiHttp(url: string, apiKey: string, body: string, errorLabel: string): Promise<string> {
   const resp = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
     body,
   });
 
@@ -57,9 +57,10 @@ async function callGeminiHttp(url: string, body: string, errorLabel: string): Pr
   }
 
   const data = (await resp.json()) as {
-    candidates?: { content?: { parts?: { text?: string }[] } }[];
+    candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[];
   };
-  const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+  const text = data.candidates?.[0]?.content?.parts?.filter((part) => !part.thought)
+    .map((part) => part.text ?? '').join('');
   if (!text) throw new Error(`Empty ${errorLabel} response`);
   return text;
 }
@@ -107,13 +108,14 @@ export async function withModelFallback<T>(
 
 export async function callAndParse<T>(
   url: string,
+  apiKey: string,
   body: string,
   parse: (text: string) => T,
   errorLabel: string,
   retryOptions: RetryOptions
 ): Promise<T> {
   return withRetry(async () => {
-    const text = await callGeminiHttp(url, body, errorLabel);
+    const text = await callGeminiHttp(url, apiKey, body, errorLabel);
     return parse(text);
   }, retryOptions);
 }

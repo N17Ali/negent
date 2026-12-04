@@ -43,11 +43,11 @@ async function callModel(
 ): Promise<SelectionResult> {
   const prompt = buildPrompt(candidates, recentTitles);
   const systemInstruction = buildSystemInstruction();
-  const url = buildGeminiUrl(model, apiKey);
+  const url = buildGeminiUrl(model);
   const body = buildGeminiBody(prompt, 0.2, 16384, 'application/json', systemInstruction);
   const retry: RetryOptions = { ...RETRY, label: model };
 
-  return callAndParse(url, body, (text) => parseSelection(text, candidates), 'selector', retry);
+  return callAndParse(url, apiKey, body, (text) => parseSelection(text, candidates), 'selector', retry);
 }
 
 function buildSystemInstruction(): string {

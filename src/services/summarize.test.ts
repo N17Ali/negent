@@ -81,11 +81,12 @@ describe('summarizeAndTranslate', () => {
     expect(body.generationConfig.responseMimeType).toBe('application/json');
   });
 
-  it('includes API key in URL', async () => {
+  it('sends the API key in a header and keeps it out of the URL', async () => {
     fetchMock.mockResolvedValueOnce(OK_RESPONSE(VALID_RESULT));
     await summarizeAndTranslate('T', 'C', 'S', 'SECRET_KEY');
-    const [url] = fetchMock.mock.calls[0];
-    expect(url).toContain('key=SECRET_KEY');
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(new URL(url).search).toBe('');
+    expect(new Headers(init.headers).get('x-goog-api-key')).toBe('SECRET_KEY');
   });
 
   it('asks for a bounded 2-4 paragraph, finished summary', async () => {

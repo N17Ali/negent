@@ -101,7 +101,8 @@ describe('selectTopArticles', () => {
     await selectTopArticles(candidates, [], 'KEY');
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toContain(`/models/${GEMINI_MODEL}:generateContent`);
-    expect(url).toContain('key=KEY');
+    expect(new URL(url).search).toBe('');
+    expect(new Headers(init.headers).get('x-goog-api-key')).toBe('KEY');
     const body = JSON.parse(init.body);
     expect(body.contents[0].parts[0].text).toContain('GTA 6');
     expect(body.generationConfig.responseMimeType).toBe('application/json');
@@ -110,14 +111,14 @@ describe('selectTopArticles', () => {
 
   it('puts curation rules in systemInstruction, not in user content', async () => {
     fetchMock.mockResolvedValueOnce(OK_RESPONSE(VALID_SELECTION));
-    const candidates = [{ id: 1, title: 'GTA 6', snippet: 'delayed', source: 'IGN' }];
+    const candidates = [{ id: 1, title: 'Fixture headline for prompt routing', snippet: 'delayed', source: 'IGN' }];
     await selectTopArticles(candidates, [], 'KEY');
     const body = JSON.parse(fetchMock.mock.calls[0][1].body);
     expect(body.systemInstruction).toBeDefined();
     expect(body.systemInstruction.parts[0].text).toContain('tech news curator');
     expect(body.systemInstruction.parts[0].text).toContain('Clear YES');
     // Article data stays in user content, not system instruction
-    expect(body.systemInstruction.parts[0].text).not.toContain('GTA 6');
+    expect(body.systemInstruction.parts[0].text).not.toContain(candidates[0].title);
   });
 
   it('includes recent delivered titles in prompt for dedup', async () => {

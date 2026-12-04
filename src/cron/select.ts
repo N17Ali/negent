@@ -5,33 +5,36 @@ import { fetchArticleText } from '../services/extract';
 import { registerCron } from '../utils/cronRegistry';
 import {
   getRawArticlesBatch,
-  getRecentDeliveredTitles,
+  getRecentStoryTitles,
   markArticlesSkipped,
   markArticlesSelected,
   getSelectedArticles,
   lockArticle,
   markArticleDone,
   markArticleFailed,
+  requeueInterruptedArticles,
 } from '../db';
 import { BATCH_SELECT_SIZE, RECENT_DELIVERED_TITLES } from '../utils/constants';
 import { isWithinDeliveryHours } from '../utils/time';
 
-export async function selectCron(env: Env, force = false): Promise<void> {
-  if (!force && !isWithinDeliveryHours()) {
-    console.log('select: outside delivery hours (9am-9pm Tehran), skipping');
+export async function selectCron(env: Env, force = false, overnight = false): Promise<void> {
+  if (!force && isWithinDeliveryHours() === overnight) {
+    console.log('select: outside scheduled selection window, skipping');
     return;
   }
   if (force) {
     console.log('select: force=true — bypassing delivery-hours gate');
   }
 
-  const { results: rawRows } = await getRawArticlesBatch(env.DB, BATCH_SELECT_SIZE);
+  await requeueInterruptedArticles(env.DB);
+  const { results: rawRows } = await getRawArticlesBatch(env.DB, overnight ? 60 : BATCH_SELECT_SIZE);
   if (rawRows.length) {
     console.log(`select: ${rawRows.length} raw articles found`);
     await selectAndSummarize(env, rawRows);
   } else {
     console.log('select: no raw articles to select from');
   }
+  await summarizePending(env);
   // Delivery is a separate cron (cron/deliver.ts) — this run only produces `done`
   // articles for it to ship one-per-tick with their voice reading.
 }
@@ -40,10 +43,8 @@ async function selectAndSummarize(
   env: Env,
   rawRows: RawArticle[]
 ): Promise<void> {
-  // Wider recent-delivered window than a single run so a story delivered earlier in the
-  // day still guards against a same-story near-duplicate showing up hours later (the
-  // selector has no memory of past runs — this list is its only cross-run dedup signal).
-  const { results: recent } = await getRecentDeliveredTitles(env.DB, RECENT_DELIVERED_TITLES);
+  // Include queued stories so overnight batches can deduplicate before delivery opens.
+  const { results: recent } = await getRecentStoryTitles(env.DB, RECENT_DELIVERED_TITLES);
   const recentTitles = recent.map((r) => r.title);
 
   let selectedIds: number[];
@@ -84,6 +85,9 @@ async function selectAndSummarize(
   }
 
   await markArticlesSelected(env.DB, selectedIds);
+}
+
+async function summarizePending(env: Env): Promise<void> {
 
   const { results: selectedArticles } = await getSelectedArticles(env.DB);
   if (!selectedArticles.length) {
@@ -141,4 +145,6 @@ async function selectAndSummarize(
   console.log(`select: summarized ${succeeded}/${selectedArticles.length} articles`);
 }
 
-registerCron('30 5,6,7,8,9,10,11,12,13,14,15,16 * * *', selectCron);
+registerCron('30 5,6,7,8,9,10,11,12,13,14,15,16 * * *', (env, force) => selectCron(env, force));
+// Tehran 22:00, 01:00, 04:00, 07:00, and 08:00.
+registerCron('30 0,3,4,18,21 * * *', (env, force) => selectCron(env, force, true));

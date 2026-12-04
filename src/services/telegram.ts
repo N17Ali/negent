@@ -11,6 +11,7 @@ export async function sendArticle(
 ): Promise<number | null> {
   const footer = formatFooter(article, sourceName);
   const summary = formatSummary(article.summary_fa || '');
+  const action = translationButton(article.id);
 
   const hasMedia =
     !!article.media_url && (article.media_type === 'photo' || article.media_type === 'video');
@@ -24,8 +25,8 @@ export async function sendArticle(
     if (caption.length <= MAX_CAPTION_LENGTH) {
       const id =
         article.media_type === 'photo'
-          ? await sendPhoto(chatId, article.media_url!, caption, botToken)
-          : await sendVideo(chatId, article.media_url!, caption, botToken);
+          ? await sendPhoto(chatId, article.media_url!, caption, botToken, action)
+          : await sendVideo(chatId, article.media_url!, caption, botToken, action);
       if (id !== null) return id;
       // media failed (e.g. dead image URL) → fall through to a plain text message
     } else {
@@ -38,24 +39,30 @@ export async function sendArticle(
       // The summary is the point — send it in full regardless of whether media attached.
       // Return this text message's id: it's the one worth quoting with the voice reading.
       const body = `${summary}${footer}`;
-      return sendMessage(chatId, truncate(body, MAX_MESSAGE_LENGTH), botToken);
+      return sendMessage(chatId, truncate(body, MAX_MESSAGE_LENGTH), botToken, action);
     }
   }
 
-  return sendMessage(chatId, formatMessage(article, sourceName), botToken);
+  return sendMessage(chatId, formatMessage(article, sourceName), botToken, action);
+}
+
+function translationButton(id: number) {
+  return { inline_keyboard: [[{ text: 'ترجمه کامل', callback_data: `translate:${id}` }]] };
 }
 
 async function sendPhoto(
   chatId: number,
   photoUrl: string,
   caption: string,
-  token: string
+  token: string,
+  replyMarkup?: ReturnType<typeof translationButton>
 ): Promise<number | null> {
   const resp = await tgFetch(token, 'sendPhoto', {
     chat_id: chatId,
     photo: photoUrl,
     caption,
     parse_mode: 'HTML',
+    reply_markup: replyMarkup,
   });
   if (resp.ok) return messageIdFrom(resp);
   const data = (await resp.json()) as { description?: string };
@@ -73,13 +80,15 @@ async function sendVideo(
   chatId: number,
   videoUrl: string,
   caption: string,
-  token: string
+  token: string,
+  replyMarkup?: ReturnType<typeof translationButton>
 ): Promise<number | null> {
   const resp = await tgFetch(token, 'sendVideo', {
     chat_id: chatId,
     video: videoUrl,
     caption,
     parse_mode: 'HTML',
+    reply_markup: replyMarkup,
   });
   if (resp.ok) return messageIdFrom(resp);
   return null;
@@ -121,17 +130,40 @@ function escapeHtmlPreserveLinks(text: string): string {
 export async function sendMessage(
   chatId: number,
   text: string,
-  token: string
+  token: string,
+  replyMarkup?: ReturnType<typeof translationButton>,
+  replyTo?: number | null
 ): Promise<number | null> {
   const resp = await tgFetch(token, 'sendMessage', {
     chat_id: chatId,
     text,
     parse_mode: 'HTML',
     disable_web_page_preview: false,
+    reply_markup: replyMarkup,
+    reply_parameters: replyParameters(replyTo),
   });
   if (resp.ok) return messageIdFrom(resp);
   handleTgError(resp.status);
   return null;
+}
+
+export async function answerCallback(id: string, token: string): Promise<void> {
+  await tgFetch(token, 'answerCallbackQuery', { callback_query_id: id });
+}
+
+function replyParameters(messageId?: number | null) {
+  return messageId ? { message_id: messageId, allow_sending_without_reply: true } : undefined;
+}
+
+export async function sendTranslationDocument(chatId: number, html: string, token: string, replyTo?: number | null): Promise<boolean> {
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  const reply = replyParameters(replyTo);
+  if (reply) form.append('reply_parameters', JSON.stringify(reply));
+  form.append('document', new Blob([html], { type: 'text/html;charset=utf-8' }), 'translation-fa.html');
+  const response = await fetch(`https://api.telegram.org/bot${token}/sendDocument`, { method: 'POST', body: form });
+  if (response.ok) return true;
+  return handleTgError(response.status);
 }
 
 /** Extract message_id from a successful Telegram API response, or null if absent. */

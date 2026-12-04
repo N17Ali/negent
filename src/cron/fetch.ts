@@ -1,6 +1,6 @@
 import { Env } from '../types';
 import { parseFeed, computeUrlHash, parsePubDate } from '../services/rss';
-import { getNextSource, advanceSourceOrder, batchInsertArticles, ArticleInsert, cleanupOldArticles } from '../db';
+import { getNextSource, advanceSourceOrder, batchInsertArticles, ArticleInsert, cleanupOldArticles, pruneArticleAudit, recordFilteredArticles } from '../db';
 import { isRelevantArticle } from '../utils/filter';
 import { MAX_ARTICLE_AGE_HOURS } from '../utils/constants';
 import { registerCron } from '../utils/cronRegistry';
@@ -11,6 +11,7 @@ export async function fetchCron(env: Env): Promise<void> {
   // here aborted the whole run and nothing new was ever saved).
   try {
     const cleanup = await cleanupOldArticles(env.DB);
+    await pruneArticleAudit(env.DB);
     if (cleanup.meta.changes) {
       console.log(`fetch: cleaned up ${cleanup.meta.changes} old articles`);
     }
@@ -50,6 +51,7 @@ export async function fetchCron(env: Env): Promise<void> {
   const maxAgeMs = MAX_ARTICLE_AGE_HOURS * 60 * 60 * 1000;
   const now = Date.now();
   const toInsert: ArticleInsert[] = [];
+  const filtered: { link: string; title: string }[] = [];
   for (const item of items) {
     if (!item.link) continue;
     // Reject articles whose publish date is older than the age window. Feeds
@@ -63,6 +65,7 @@ export async function fetchCron(env: Env): Promise<void> {
     }
     if (!isRelevantArticle(item.title, item.description || '')) {
       skipped++;
+      if (filtered.length < 25) filtered.push({ link: item.link, title: item.title });
       continue;
     }
     const urlHash = await computeUrlHash(item.link);
@@ -82,6 +85,11 @@ export async function fetchCron(env: Env): Promise<void> {
   if (toInsert.length) {
     const results = await batchInsertArticles(env.DB, toInsert);
     inserted = results.filter((r) => r.meta.changes).length;
+  }
+  try {
+    await recordFilteredArticles(env.DB, filtered);
+  } catch (err) {
+    console.warn('fetch: unable to retain filtered article audit', err);
   }
 
   console.log(

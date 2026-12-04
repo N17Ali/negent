@@ -1,5 +1,32 @@
-import { describe, it, expect } from 'vitest';
-import { chunkText, trimToSentence } from './tts';
+import { describe, it, expect, vi } from 'vitest';
+import { chunkText, prepareNarrationText, synthesizeChunk, trimToSentence } from './tts';
+
+it('allows audio to finish beyond 30 seconds if audio frames keep arriving', async () => {
+  vi.useFakeTimers();
+  const ws = Object.assign(new EventTarget(), { accept: vi.fn(), send: vi.fn(), close: vi.fn() });
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ webSocket: ws }));
+  const frame = (value: object) => ws.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(value) }));
+  try {
+    const audio = synthesizeChunk('خبر', 'test');
+    await vi.advanceTimersByTimeAsync(0);
+    frame({ setupComplete: {} });
+    await vi.advanceTimersByTimeAsync(20_000);
+    frame({ serverContent: { modelTurn: { parts: [{ inlineData: { data: 'AQI=' } }] } } });
+    await vi.advanceTimersByTimeAsync(15_000);
+    frame({ serverContent: { turnComplete: true } });
+    await expect(audio).resolves.toEqual(Uint8Array.of(1, 2));
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('marks the correct Persian vowel on critical and crisis', () => {
+  expect(prepareNarrationText('این خبر بحرانی بود؛ بَحرانی و بحران.'))
+    .toBe('این خبر بُحرانی بود؛ بُحرانی و بُحران.');
+  expect(prepareNarrationText('نام بحرانیان')).toBe('نام بحرانیان');
+  expect(prepareNarrationText('حفره و حَفره امنیتی')).toBe('حُفره و حُفره امنیتی');
+});
 
 describe('chunkText', () => {
   it('returns the text as a single chunk when under the limit', () => {
