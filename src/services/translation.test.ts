@@ -1,9 +1,45 @@
 import { describe, expect, it, vi } from 'vitest';
-import { extractTranslationSections, fetchTranslationSource, processTranslation, renderTranslationSection, translationUrl } from './translation';
+import { extractTranslationSections, fetchTranslationSource, processTranslation, renderTranslationSection, serveTranslation, translationUrl } from './translation';
 import type { Env } from '../types';
 import { sendTranslationDocument } from './telegram';
 
 describe('full article translation', () => {
+  it('serves stored HTML and returns 404 for an evicted link', async () => {
+    const first = vi.fn().mockResolvedValueOnce({ document: '<h1>عنوان</h1>' }).mockResolvedValueOnce(null);
+    const bind = vi.fn().mockReturnValue({ first });
+    const db = { prepare: vi.fn().mockReturnValue({ bind }) } as unknown as D1Database;
+    const page = await serveTranslation('id', db);
+    expect(await page.text()).toBe('<h1>عنوان</h1>');
+    expect(page.headers.get('Cache-Control')).toContain('no-store');
+    expect(bind).toHaveBeenCalledWith('id');
+    expect((await serveTranslation('gone', db)).status).toBe(404);
+  });
+
+  it('replies with the hosted Instant View link when a Telegram template is configured', async () => {
+    const id = '1'.repeat(32);
+    const first = vi.fn().mockResolvedValue({
+      url: 'https://example.com/news', chat_id: 17, message_id: 31,
+      document: '<h1>عنوان</h1>', failed: 0, public_id: id,
+    });
+    const statement = { first, run: vi.fn(), bind: vi.fn() };
+    statement.bind.mockReturnValue(statement);
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ result: { message_id: 42 } }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await processTranslation({
+        DB: { prepare: vi.fn().mockReturnValue(statement) } as unknown as D1Database,
+        BOT_TOKEN: 'test', GEMINI_API_KEY: 'test', TRANSLATION_PUBLIC_ORIGIN: 'https://negent.example.com',
+        TRANSLATION_INSTANT_VIEW_HASH: 'template',
+      });
+      expect(fetchMock.mock.calls[0][0]).toMatch(/\/sendMessage$/);
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({
+        reply_parameters: { message_id: 31 },
+        text: expect.stringContaining(`https://t.me/iv?url=https%3A%2F%2Fnegent.example.com%2Ftranslations%2F${id}&amp;rhash=template`),
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it('replies in the same tick when the publisher refuses a queued request', async () => {
     const url = 'https://www.bleepingcomputer.com/news/example/';
     const first = vi.fn()

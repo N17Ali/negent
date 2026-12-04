@@ -5,8 +5,8 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "db:local": "wrangler d1 execute negent-db --local --file=schema.sql",
-    "db:remote": "wrangler d1 execute negent-db --remote --file=schema.sql",
+    "db:local": "bun scripts/apply-schema.mjs --local",
+    "db:remote": "bun scripts/apply-schema.mjs --remote",
     "migrate:local": "wrangler d1 execute negent-db --local --file=migration_001_category_score.sql",
     "migrate:remote": "wrangler d1 execute negent-db --remote --file=migration_001_category_score.sql",
     "migrate:002:local": "wrangler d1 execute negent-db --local --file=migration_002_full_fa.sql",

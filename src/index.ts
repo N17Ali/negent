@@ -1,6 +1,7 @@
 import { Env } from './types';
 import { handleUpdate } from './bot/commands';
 import { getCronHandler } from './utils/cronRegistry';
+import { serveTranslation } from './services/translation';
 
 // Import cron handlers to trigger their registerCron calls
 import './cron/fetch';
@@ -11,6 +12,10 @@ import './cron/bulletin';
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const translationId = /^\/translations\/([a-f0-9]{32})$/.exec(url.pathname)?.[1];
+    if (translationId && (request.method === 'GET' || request.method === 'HEAD')) {
+      return serveTranslation(translationId, env.DB, request.method === 'HEAD');
+    }
 
     if (request.method === 'POST' && url.pathname === `/webhook/${env.BOT_TOKEN}`) {
       try {

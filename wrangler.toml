@@ -28,6 +28,10 @@ binding = "DB"
 database_name = "negent-db"
 database_id = "ec9dfe1e-e988-4a9d-b001-2fef8abd488a"
 
+[vars]
+TRANSLATION_PUBLIC_ORIGIN = "https://negent.aliminium.workers.dev"
+TRANSLATION_INSTANT_VIEW_HASH = "ee8c844ea295e3"
+
 [observability.logs]
 enabled = true
 invocation_logs = true

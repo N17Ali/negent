@@ -1,6 +1,26 @@
 import { execFileSync } from 'node:child_process';
 import { expect, it } from 'vitest';
 
+it('caps completed translations at 1000 and evicts the oldest on completion', () => {
+  const script = `
+    import { Database } from 'bun:sqlite';
+    const db = new Database(':memory:');
+    db.exec("CREATE TABLE article_translations (url TEXT PRIMARY KEY, document TEXT)");
+    db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1001) INSERT INTO article_translations SELECT 'legacy-' || i, '<p>text</p>' FROM n");
+    db.exec(await Bun.file('migration_007_hosted_translations.sql').text());
+    db.exec("INSERT INTO article_translations (url) VALUES ('pending')");
+    db.exec("UPDATE article_translations SET document='<p>new</p>', public_id='new-id', completed_at='2026-12-04 09:00:00.000' WHERE url='pending'");
+    console.log(JSON.stringify({
+      count: db.query("SELECT count(*) n FROM article_translations WHERE document IS NOT NULL").get().n,
+      oldest: db.query("SELECT url FROM article_translations ORDER BY completed_at, rowid LIMIT 1").get().url,
+      newArticle: db.query("SELECT document FROM article_translations WHERE public_id='new-id'").get().document,
+      legacyIds: db.query("SELECT count(DISTINCT public_id) n FROM article_translations").get().n,
+    }));
+  `;
+  expect(JSON.parse(execFileSync('bun', ['-e', script], { encoding: 'utf8' })))
+    .toEqual({ count: 1000, oldest: 'legacy-3', newArticle: '<p>new</p>', legacyIds: 1000 });
+});
+
 it('adds reply IDs without dropping existing queued translation requests', () => {
   const script = `
     import { Database } from 'bun:sqlite';
