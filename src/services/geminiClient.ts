@@ -11,6 +11,7 @@ export interface RetryOptions {
   retryDelaysMs: number[];
   label: string;
   retryableStatus?: Set<number>;
+  requireCompleteOutput?: boolean;
 }
 
 export function buildGeminiUrl(model: string): string {
@@ -34,7 +35,7 @@ export function buildGeminiBody(
   return JSON.stringify(body);
 }
 
-async function callGeminiHttp(url: string, apiKey: string, body: string, errorLabel: string): Promise<string> {
+async function callGeminiHttp(url: string, apiKey: string, body: string, errorLabel: string, requireCompleteOutput: boolean): Promise<string> {
   const resp = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
@@ -57,15 +58,19 @@ async function callGeminiHttp(url: string, apiKey: string, body: string, errorLa
   }
 
   const data = (await resp.json()) as {
-    candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[];
+    candidates?: { finishReason?: string; content?: { parts?: { text?: string; thought?: boolean }[] } }[];
   };
-  const text = data.candidates?.[0]?.content?.parts?.filter((part) => !part.thought)
+  const candidate = data.candidates?.[0];
+  if (requireCompleteOutput && candidate?.finishReason && candidate.finishReason !== 'STOP') {
+    throw new Error(`${errorLabel} returned an incomplete response (${candidate.finishReason})`);
+  }
+  const text = candidate?.content?.parts?.filter((part) => !part.thought)
     .map((part) => part.text ?? '').join('');
   if (!text) throw new Error(`Empty ${errorLabel} response`);
   return text;
 }
 
-export async function withRetry<T>(fn: () => Promise<T>, options: RetryOptions): Promise<T> {
+async function withRetry<T>(fn: () => Promise<T>, options: RetryOptions): Promise<T> {
   const retryable = options.retryableStatus ?? DEFAULT_RETRYABLE_STATUS;
   let lastError: Error | null = null;
 
@@ -115,7 +120,7 @@ export async function callAndParse<T>(
   retryOptions: RetryOptions
 ): Promise<T> {
   return withRetry(async () => {
-    const text = await callGeminiHttp(url, apiKey, body, errorLabel);
+    const text = await callGeminiHttp(url, apiKey, body, errorLabel, retryOptions.requireCompleteOutput ?? false);
     return parse(text);
   }, retryOptions);
 }

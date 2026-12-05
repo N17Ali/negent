@@ -4,6 +4,7 @@ import type { Env } from '../types';
 import { fetchCron } from './fetch';
 
 vi.mock('../db', () => ({
+  PRIORITY_FEEDS: [],
   cleanupOldArticles: vi.fn().mockResolvedValue({ meta: { changes: 0 } }),
   pruneArticleAudit: vi.fn(),
   getNextSource: vi.fn().mockResolvedValue({ id: 1, name: 'Feed', url: 'https://example.com/feed' }),

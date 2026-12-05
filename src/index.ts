@@ -31,7 +31,7 @@ export default {
       return new Response('negent is running');
     }
 
-    // Manual trigger for the select cron (selection → summarize). Token in path gates
+    // Manual trigger for selection and the independent audio/bulletin preparation. Token in path gates
     // access. `?force=1` bypasses the delivery-hours gate so selection can be tested at
     // night. Delivery is a separate endpoint (/run-deliver) now.
     //

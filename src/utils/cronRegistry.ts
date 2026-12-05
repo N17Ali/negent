@@ -14,7 +14,3 @@ export function registerCron(cronExpr: string, handler: CronHandler): void {
 export function getCronHandler(cronExpr: string): CronHandler | undefined {
   return registry.get(cronExpr);
 }
-
-export function getRegisteredCrons(): string[] {
-  return Array.from(registry.keys());
-}

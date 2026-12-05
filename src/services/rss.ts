@@ -1,6 +1,5 @@
 import { FeedItem } from '../types';
 import { MAX_CONTENT_LENGTH } from '../utils/constants';
-import { extractMedia } from './media';
 
 // We only keep MAX_CONTENT_LENGTH chars of the snippet, but full-content feeds
 // (content:encoded / Atom <content>) embed the whole article HTML — tens of KB per item.
@@ -10,14 +9,16 @@ import { extractMedia } from './media';
 // over MAX_CONTENT_LENGTH covers HTML tags/entities that get stripped away.
 const RAW_CONTENT_LIMIT = MAX_CONTENT_LENGTH * 4;
 
-export function parseFeed(xml: string): FeedItem[] {
+export function parseFeed(xml: string, publishedSince?: number): FeedItem[] {
   const isAtom = xml.includes('<feed') && xml.includes('http://www.w3.org/2005/Atom');
-  return isAtom ? parseAtom(xml) : parseRss(xml);
+  return isAtom ? parseAtom(xml, publishedSince) : parseRss(xml, publishedSince);
 }
 
-function parseRss(xml: string): FeedItem[] {
-  const items = extractTags(xml, 'item');
-  return items.map((itemXml) => {
+function parseRss(xml: string, publishedSince?: number): FeedItem[] {
+  const items: FeedItem[] = [];
+  for (const itemXml of extractTags(xml, 'item')) {
+    const pubDate = firstTag(itemXml, 'pubDate') || firstTag(itemXml, 'dc:date') || null;
+    if (isOlderThan(pubDate, publishedSince)) continue;
     const title = decodeEntities(firstTag(itemXml, 'title') || 'Untitled');
     const link = decodeEntities(firstTag(itemXml, 'link') || '');
     const raw = (
@@ -26,15 +27,16 @@ function parseRss(xml: string): FeedItem[] {
       ''
     ).slice(0, RAW_CONTENT_LIMIT);
     const description = stripHtml(decodeEntities(raw)).slice(0, MAX_CONTENT_LENGTH);
-    const pubDate = firstTag(itemXml, 'pubDate') || firstTag(itemXml, 'dc:date') || null;
-    const { mediaUrl, mediaType } = extractMedia(itemXml);
-    return { title, link, description, pubDate, mediaUrl, mediaType };
-  });
+    items.push({ title, link, description, pubDate });
+  }
+  return items;
 }
 
-function parseAtom(xml: string): FeedItem[] {
-  const entries = extractTags(xml, 'entry');
-  return entries.map((entryXml) => {
+function parseAtom(xml: string, publishedSince?: number): FeedItem[] {
+  const items: FeedItem[] = [];
+  for (const entryXml of extractTags(xml, 'entry')) {
+    const pubDate = firstTag(entryXml, 'published') || firstTag(entryXml, 'updated') || null;
+    if (isOlderThan(pubDate, publishedSince)) continue;
     const title = decodeEntities(firstTag(entryXml, 'title') || 'Untitled');
     const linkMatch = entryXml.match(/<link[^>]+href=["']([^"']+)["'][^>]*\/?>/);
     const link = linkMatch ? decodeEntities(linkMatch[1]) : '';
@@ -43,10 +45,15 @@ function parseAtom(xml: string): FeedItem[] {
       RAW_CONTENT_LIMIT
     );
     const description = stripHtml(decodeEntities(raw)).slice(0, MAX_CONTENT_LENGTH);
-    const pubDate = firstTag(entryXml, 'published') || firstTag(entryXml, 'updated') || null;
-    const { mediaUrl, mediaType } = extractMedia(entryXml);
-    return { title, link, description, pubDate, mediaUrl, mediaType };
-  });
+    items.push({ title, link, description, pubDate });
+  }
+  return items;
+}
+
+function isOlderThan(pubDate: string | null, cutoff: number | undefined): boolean {
+  if (cutoff === undefined) return false;
+  const publishedMs = parsePubDate(pubDate);
+  return publishedMs !== null && publishedMs < cutoff;
 }
 
 export function extractTags(xml: string, tagName: string): string[] {

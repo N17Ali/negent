@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { extractReadableText, fetchArticleText } from './extract';
+import { articleHtmlToText, extractArticleContent, fetchArticleText } from './extract';
 
 const HTML_RESPONSE = (body: string) =>
   ({
@@ -9,24 +9,28 @@ const HTML_RESPONSE = (body: string) =>
     text: async () => body,
   }) as unknown as Response;
 
-describe('extractReadableText', () => {
+function readArticle(html: string, limit?: number) {
+  return articleHtmlToText(extractArticleContent(html)?.body ?? '', limit);
+}
+
+describe('article extraction', () => {
   it('prefers the <article> region over surrounding chrome', () => {
     const html = `<html><body>
       <nav>Home About Contact</nav>
       <article><p>The real story is here.</p></article>
       <footer>Copyright 2026</footer>
     </body></html>`;
-    const text = extractReadableText(html);
+    const text = readArticle(html);
     expect(text).toContain('The real story is here.');
     expect(text).not.toContain('Copyright');
     expect(text).not.toContain('Home About');
   });
 
-  it('falls back to <main>, then <body>', () => {
+  it('falls back to <main> and rejects unmarked pages', () => {
     const mainHtml = `<body><main><p>Main content</p></main></body>`;
-    expect(extractReadableText(mainHtml)).toBe('Main content');
+    expect(readArticle(mainHtml)).toBe('Main content');
     const bodyHtml = `<body><p>Body content</p></body>`;
-    expect(extractReadableText(bodyHtml)).toBe('Body content');
+    expect(readArticle(bodyHtml)).toBe('');
   });
 
   it('drops script and style blocks', () => {
@@ -35,7 +39,7 @@ describe('extractReadableText', () => {
       <style>.a { color: red; }</style>
       <p>Visible text</p>
     </article>`;
-    const text = extractReadableText(html);
+    const text = readArticle(html);
     expect(text).toContain('Visible text');
     expect(text).not.toContain('alert');
     expect(text).not.toContain('color: red');
@@ -43,27 +47,27 @@ describe('extractReadableText', () => {
 
   it('preserves paragraph breaks from block tags', () => {
     const html = `<article><p>First para.</p><p>Second para.</p></article>`;
-    expect(extractReadableText(html)).toBe('First para.\nSecond para.');
+    expect(readArticle(html)).toBe('First para.\nSecond para.');
   });
 
   it('decodes HTML entities', () => {
     const html = `<article><p>Sales &amp; records hit 30&#37; growth</p></article>`;
-    expect(extractReadableText(html)).toBe('Sales & records hit 30% growth');
+    expect(readArticle(html)).toBe('Sales & records hit 30% growth');
   });
 
   it('collapses whitespace runs', () => {
     const html = `<article><p>Too    many\t\tspaces</p></article>`;
-    expect(extractReadableText(html)).toBe('Too many spaces');
+    expect(readArticle(html)).toBe('Too many spaces');
   });
 
   it('truncates to the max length', () => {
     const body = '<p>' + 'a'.repeat(20000) + '</p>';
-    const text = extractReadableText(`<article>${body}</article>`, 500);
+    const text = readArticle(`<article>${body}</article>`, 500);
     expect(text.length).toBe(500);
   });
 
   it('returns empty string for tag-only / empty html', () => {
-    expect(extractReadableText('<html><body></body></html>')).toBe('');
+    expect(readArticle('<html><body></body></html>')).toBe('');
   });
 });
 

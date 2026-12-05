@@ -1,9 +1,17 @@
 import { Env } from '../types';
-import { parseFeed, computeUrlHash, parsePubDate } from '../services/rss';
-import { getNextSource, advanceSourceOrder, batchInsertArticles, ArticleInsert, cleanupOldArticles, pruneArticleAudit, recordFilteredArticles } from '../db';
+import { parseFeed, computeUrlHash } from '../services/rss';
+import { getNextSource, advanceSourceOrder, batchInsertArticles, ArticleInsert, cleanupOldArticles, pruneArticleAudit, recordFilteredArticles, PRIORITY_FEEDS } from '../db';
 import { isRelevantArticle } from '../utils/filter';
 import { MAX_ARTICLE_AGE_HOURS } from '../utils/constants';
 import { registerCron } from '../utils/cronRegistry';
+import { readResponseText } from '../utils/responseText';
+
+const SPECIALIZED_FEEDS = [
+  'https://feeds.feedburner.com/ign/news', 'https://www.eurogamer.net/feed', 'https://www.rockpapershotgun.com/feed',
+  'https://laravel.com/feed', 'https://blog.rust-lang.org/feed.xml', 'https://go.dev/blog/feed.atom',
+  'https://react.dev/rss.xml', 'https://nextjs.org/feed.xml', 'https://nodejs.org/en/feed/blog.xml',
+  'https://www.djangoproject.com/rss/weblog/', 'https://rubyonrails.org/feed.xml', 'https://devblogs.microsoft.com/dotnet/feed/',
+];
 
 export async function fetchCron(env: Env): Promise<void> {
   // Cleanup is best-effort — fetching new articles is the point of this cron, so a
@@ -30,40 +38,31 @@ export async function fetchCron(env: Env): Promise<void> {
     console.log(`fetch: ${source.name} → ${source.url}`);
     const resp = await fetch(source.url, {
       headers: { 'User-Agent': 'negent/1.0 (RSS reader)' },
+      signal: AbortSignal.timeout(15_000),
     });
     if (!resp.ok) {
       console.warn(`fetch: ${source.name} returned HTTP ${resp.status}`);
-      await advanceSourceOrder(env.DB, source.id);
+      await advanceSourceOrder(env.DB, source.id, false);
       return;
     }
-    xml = await resp.text();
+    xml = await readResponseText(resp, 3_000_000);
   } catch (err) {
     console.error(`fetch: ${source.name} failed:`, err instanceof Error ? err.message : err);
-    await advanceSourceOrder(env.DB, source.id);
+    await advanceSourceOrder(env.DB, source.id, false);
     return;
   }
 
-  const items = parseFeed(xml);
-  console.log(`fetch: ${source.name} parsed ${items.length} items`);
+  const maxAgeMs = MAX_ARTICLE_AGE_HOURS * 60 * 60 * 1000;
+  const items = parseFeed(xml, Date.now() - maxAgeMs);
+  console.log(`fetch: ${source.name} parsed ${items.length} recent or undated items`);
 
   let skipped = 0;
-  let stale = 0;
-  const maxAgeMs = MAX_ARTICLE_AGE_HOURS * 60 * 60 * 1000;
-  const now = Date.now();
   const toInsert: ArticleInsert[] = [];
   const filtered: { link: string; title: string }[] = [];
   for (const item of items) {
     if (!item.link) continue;
-    // Reject articles whose publish date is older than the age window. Feeds
-    // sometimes re-list old posts under a new URL slug (different url_hash), so
-    // dedup can't catch them — only the publish date can. Items with no/unparseable
-    // date are allowed through (some feeds omit it) and bounded later by fetched_at.
-    const publishedMs = parsePubDate(item.pubDate);
-    if (publishedMs !== null && now - publishedMs > maxAgeMs) {
-      stale++;
-      continue;
-    }
-    if (!isRelevantArticle(item.title, item.description || '')) {
+    if (!PRIORITY_FEEDS.includes(source.url) && !SPECIALIZED_FEEDS.includes(source.url)
+      && !isRelevantArticle(item.title, item.description || '')) {
       skipped++;
       if (filtered.length < 25) filtered.push({ link: item.link, title: item.title });
       continue;
@@ -75,8 +74,6 @@ export async function fetchCron(env: Env): Promise<void> {
       url: item.link,
       title: item.title,
       contentSnippet: item.description || null,
-      mediaUrl: item.mediaUrl,
-      mediaType: item.mediaType,
       publishedAt: item.pubDate,
     });
   }
@@ -93,7 +90,7 @@ export async function fetchCron(env: Env): Promise<void> {
   }
 
   console.log(
-    `fetch: ${source.name} inserted ${inserted} new, skipped ${skipped} irrelevant, ${stale} stale`
+    `fetch: ${source.name} inserted ${inserted} new, skipped ${skipped} irrelevant`
   );
   await advanceSourceOrder(env.DB, source.id);
 }

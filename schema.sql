@@ -9,6 +9,12 @@ CREATE TABLE IF NOT EXISTS sources (
   created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS source_poll_state (
+  source_id INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+  next_at TEXT NOT NULL,
+  failures INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS articles (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
   source_id       INTEGER NOT NULL REFERENCES sources(id),
@@ -57,6 +63,7 @@ CREATE TABLE IF NOT EXISTS delivery_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_delivery_log_article ON delivery_log(article_id, chat_id);
+CREATE INDEX IF NOT EXISTS idx_delivery_log_chat_hour ON delivery_log(chat_id, sent_at) WHERE success = 1;
 
 CREATE TABLE IF NOT EXISTS article_audit (
   id INTEGER PRIMARY KEY,
@@ -148,6 +155,44 @@ CREATE TABLE IF NOT EXISTS translation_requests (
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_translation_public_id ON article_translations(public_id);
 CREATE INDEX IF NOT EXISTS idx_translation_retention ON article_translations(completed_at DESC) WHERE document IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS rich_article_translations (
+  url TEXT PRIMARY KEY,
+  title TEXT,
+  source_name TEXT,
+  feed_url TEXT,
+  template TEXT,
+  translated TEXT NOT NULL DEFAULT '[]',
+  parts TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  failure TEXT,
+  lease_id TEXT,
+  lease_at TEXT,
+  retry_at TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS rich_article_links (
+  article_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
+  url TEXT NOT NULL REFERENCES rich_article_translations(url) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_rich_article_links_url ON rich_article_links(url);
+
+CREATE TABLE IF NOT EXISTS rich_article_deliveries (
+  url TEXT NOT NULL REFERENCES rich_article_translations(url) ON DELETE CASCADE,
+  chat_id INTEGER NOT NULL,
+  request_id INTEGER NOT NULL,
+  next_part INTEGER NOT NULL DEFAULT 0,
+  first_message_id INTEGER,
+  status TEXT NOT NULL DEFAULT 'pending',
+  lease_id TEXT,
+  lease_at TEXT,
+  retry_at TEXT,
+  error TEXT,
+  PRIMARY KEY (url, chat_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rich_article_deliveries_chat ON rich_article_deliveries(chat_id, request_id, status);
+
 
 CREATE TRIGGER IF NOT EXISTS cap_translations_after_insert
 AFTER INSERT ON article_translations

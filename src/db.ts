@@ -1,21 +1,38 @@
-import { Source, Subscriber, RawArticle, SelectedArticle, DoneArticle, DeliverableArticle } from './types';
-import { MIN_RELEVANCE_SCORE, MAX_ARTICLE_AGE_HOURS } from './utils/constants';
+import { Source, RawArticle, SelectedArticle } from './types';
+import { MAX_ARTICLE_AGE_HOURS } from './utils/constants';
+
+export const PRIORITY_FEEDS = [
+  'https://eugeneyan.com/feed.xml', 'https://www.sh-reya.com/rss.xml', 'https://hamel.dev/index.xml',
+  'https://vllm.ai/blog/rss.xml', 'https://arize.com/blog/feed/', 'https://simonwillison.net/atom/everything/',
+  'https://www.digitalfoundry.net/feeds/latest', 'https://blog.playstation.com/feed/',
+  'https://news.xbox.com/en-us/feed/', 'https://www.gematsu.com/feed',
+];
 
 export function getNextSource(db: D1Database) {
   return db
-    .prepare('SELECT * FROM sources WHERE active = 1 ORDER BY fetch_order ASC LIMIT 1')
+    .prepare(
+      `SELECT s.* FROM sources s LEFT JOIN source_poll_state p ON p.source_id = s.id
+       WHERE s.active = 1 AND (p.next_at IS NULL OR p.next_at <= datetime('now'))
+       ORDER BY CASE WHEN p.next_at IS NOT NULL AND p.next_at < datetime('now', '-3 hours') THEN 0
+         WHEN s.url IN (${PRIORITY_FEEDS.map(() => '?').join(',')}) THEN 1 ELSE 2 END,
+         COALESCE(p.next_at, s.last_fetched_at, ''), s.fetch_order LIMIT 1`
+    ).bind(...PRIORITY_FEEDS)
     .first<Source>();
 }
 
-export function advanceSourceOrder(db: D1Database, sourceId: number) {
-  return db
-    .prepare(
-      `UPDATE sources SET last_fetched_at = datetime('now'),
-       fetch_order = (SELECT COALESCE(MAX(fetch_order), 0) + 1 FROM sources)
-       WHERE id = ?`
-    )
-    .bind(sourceId)
-    .run();
+export function advanceSourceOrder(db: D1Database, sourceId: number, success = true) {
+  const statements = [db.prepare(
+    `INSERT INTO source_poll_state (source_id, next_at, failures)
+     SELECT id, datetime('now', CASE WHEN ? = 0 THEN '+30 minutes'
+       WHEN url IN (${PRIORITY_FEEDS.map(() => '?').join(',')}) THEN '+3 hours' ELSE '+18 hours' END), 1 - ?
+     FROM sources WHERE id = ?
+     ON CONFLICT(source_id) DO UPDATE SET
+       next_at = CASE WHEN excluded.failures = 0 THEN excluded.next_at
+         ELSE datetime('now', '+' || MIN(360, 30 * (source_poll_state.failures + 1)) || ' minutes') END,
+       failures = CASE WHEN excluded.failures = 0 THEN 0 ELSE source_poll_state.failures + 1 END`
+  ).bind(Number(success), ...PRIORITY_FEEDS, Number(success), sourceId)];
+  if (success) statements.push(db.prepare("UPDATE sources SET last_fetched_at = datetime('now') WHERE id = ?").bind(sourceId));
+  return db.batch(statements);
 }
 
 export interface ArticleInsert {
@@ -24,8 +41,6 @@ export interface ArticleInsert {
   url: string;
   title: string;
   contentSnippet: string | null;
-  mediaUrl: string | null;
-  mediaType: string | null;
   publishedAt: string | null;
 }
 
@@ -43,6 +58,8 @@ export function pruneArticleAudit(db: D1Database) {
     db.prepare("DELETE FROM bulletin_audio WHERE edition_day < date('now', '+210 minutes', '-1 day')"),
     db.prepare("DELETE FROM bulletin_deliveries WHERE edition_day < date('now', '+210 minutes', '-7 days')"),
     db.prepare("DELETE FROM bulletin_editions WHERE edition_day < date('now', '+210 minutes', '-7 days')"),
+    db.prepare(`DELETE FROM rich_article_translations AS t WHERE updated_at < datetime('now', '-7 days')
+      AND NOT EXISTS (SELECT 1 FROM rich_article_links l WHERE l.url = t.url)`),
   ]);
 }
 
@@ -64,8 +81,8 @@ export function batchInsertArticles(
     db
       .prepare(
         `INSERT OR IGNORE INTO articles
-         (source_id, url_hash, url, title, content_snippet, media_url, media_type, published_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+         (source_id, url_hash, url, title, content_snippet, published_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
       )
       .bind(
         a.sourceId,
@@ -73,8 +90,6 @@ export function batchInsertArticles(
         a.url,
         a.title,
         a.contentSnippet,
-        a.mediaUrl,
-        a.mediaType,
         a.publishedAt
       )
   );
@@ -85,7 +100,7 @@ export function getRawArticlesBatch(db: D1Database, limit: number) {
   return db
     .prepare(
       `SELECT a.id, a.source_id, a.url, a.url_hash, a.title, a.content_snippet,
-              a.media_url, a.media_type, a.published_at, a.fetched_at, s.name as source_name
+              a.published_at, a.fetched_at, s.name as source_name
        FROM articles a
        LEFT JOIN sources s ON a.source_id = s.id
        WHERE a.status = 'raw'
@@ -126,17 +141,18 @@ export function markArticlesSelected(db: D1Database, ids: number[]) {
   return updateStatusByIds(db, ids, 'selected');
 }
 
-export function getSelectedArticles(db: D1Database) {
+export function getSelectedArticles(db: D1Database, limit: number) {
   return db
     .prepare(
-      `SELECT a.id, a.source_id, a.url, a.title, a.content_snippet, a.media_url, a.media_type,
+      `SELECT a.id, a.source_id, a.url, a.title, a.content_snippet,
               a.published_at, a.fetched_at, s.name as source_name
        FROM articles a
        JOIN sources s ON a.source_id = s.id
        WHERE a.status = 'selected'
        ORDER BY a.fetched_at ASC, a.id ASC
-       LIMIT 3`
+       LIMIT ?`
     )
+    .bind(limit)
     .all<SelectedArticle & { source_name: string }>();
 }
 
@@ -163,7 +179,7 @@ export function markArticleDone(
   db: D1Database,
   articleId: number,
   summaryFa: string,
-  fullFa: string,
+  fullFa: string | null,
   category: string,
   relevanceScore: number
 ) {
@@ -186,22 +202,6 @@ export function markArticleFailed(db: D1Database, articleId: number, error: stri
     .run();
 }
 
-export function getUndeliveredArticles(db: D1Database, limit: number) {
-  return db
-    .prepare(
-      `SELECT a.id, a.source_id, a.url, a.title, a.content_snippet, a.media_url, a.media_type,
-              a.published_at, a.fetched_at, a.summary_fa, a.full_fa, a.category, a.relevance_score,
-              a.processed_at, s.name as source_name
-       FROM articles a
-       JOIN sources s ON a.source_id = s.id
-       WHERE a.status = 'done' AND a.delivered = 0 AND a.relevance_score >= ?
-       ORDER BY a.processed_at DESC
-       LIMIT ?`
-    )
-    .bind(MIN_RELEVANCE_SCORE, limit)
-    .all<DeliverableArticle>();
-}
-
 export function getRecentStoryTitles(db: D1Database, limit: number) {
   return db
     .prepare(
@@ -214,47 +214,6 @@ export function getRecentStoryTitles(db: D1Database, limit: number) {
     )
     .bind(limit)
     .all<{ title: string }>();
-}
-
-export function markDelivered(db: D1Database, articleId: number) {
-  return db
-    .prepare(
-      `UPDATE articles SET delivered = 1, delivered_at = datetime('now') WHERE id = ?`
-    )
-    .bind(articleId)
-    .run();
-}
-
-export function logDelivery(
-  db: D1Database,
-  articleId: number,
-  chatId: number,
-  success: boolean,
-  error?: string
-) {
-  return db
-    .prepare(
-      `INSERT INTO delivery_log (article_id, chat_id, success, error) VALUES (?, ?, ?, ?)`
-    )
-    .bind(articleId, chatId, success ? 1 : 0, error || null)
-    .run();
-}
-
-export function getActiveSubscribers(db: D1Database) {
-  return db
-    .prepare('SELECT * FROM subscribers WHERE is_active = 1')
-    .all<Subscriber>();
-}
-
-export function getSubscriberMessageCount(db: D1Database, chatId: number) {
-  return db
-    .prepare(
-      `SELECT COUNT(*) as c FROM delivery_log
-       WHERE chat_id = ? AND success = 1
-       AND sent_at > datetime('now', '-1 hour')`
-    )
-    .bind(chatId)
-    .first<{ c: number }>();
 }
 
 export async function upsertSubscriber(
@@ -329,7 +288,12 @@ export function getAllSources(db: D1Database) {
 // so rows orphaned by a worker killed mid-summarize also get reclaimed.
 export async function cleanupOldArticles(db: D1Database) {
   const cond = `fetched_at < datetime('now', '-${MAX_ARTICLE_AGE_HOURS} hours')
-       AND status IN ('done', 'failed', 'raw', 'skipped', 'processing')`;
+       AND (fetched_at < datetime('now', '-72 hours') OR (
+         status IN ('done', 'failed', 'raw', 'skipped', 'processing') AND (delivered <> 0 OR NOT EXISTS (
+           SELECT 1 FROM rich_article_links l JOIN rich_article_translations t ON t.url = l.url
+           WHERE l.article_id = articles.id AND t.failure IS NULL
+         ))
+       ))`;
   const [, articleResult] = await db.batch([
     db.prepare(
       `DELETE FROM delivery_log WHERE article_id IN (

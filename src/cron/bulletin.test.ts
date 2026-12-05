@@ -3,10 +3,12 @@ import { generateBulletinScript } from '../services/bulletin';
 import type { Env } from '../types';
 import { downsampleBulletinPcm, prepareBulletin, runBackgroundJobs } from './bulletin';
 import { sendAudio } from '../services/telegram';
-import { processTranslation } from '../services/translation';
+import { processRichTranslation as processTranslation } from '../services/richTranslation';
+import { summarizePending } from './select';
 
 vi.mock('../services/telegram', () => ({ sendAudio: vi.fn() }));
-vi.mock('../services/translation', () => ({ processTranslation: vi.fn() }));
+vi.mock('../services/richTranslation', () => ({ processRichTranslation: vi.fn() }));
+vi.mock('./select', () => ({ summarizePending: vi.fn() }));
 
 it('runs a delayed translation tick using the scheduled minute', async () => {
   vi.useFakeTimers();
@@ -14,6 +16,14 @@ it('runs a delayed translation tick using the scheduled minute', async () => {
   const env = {} as Env;
   await runBackgroundJobs(env, false, Date.parse('2026-12-04T09:05:50Z'));
   expect(processTranslation).toHaveBeenCalledExactlyOnceWith(env);
+});
+
+it('processes one queued story on an even minute outside the bulletin window', async () => {
+  vi.mocked(summarizePending).mockResolvedValueOnce(true);
+  const env = {} as Env;
+  await runBackgroundJobs(env, false, Date.parse('2026-12-04T09:06:50Z'));
+  expect(summarizePending).toHaveBeenCalledExactlyOnceWith(env, 1);
+  expect(processTranslation).not.toHaveBeenCalled();
 });
 
 vi.mock('../services/bulletin', () => ({ generateBulletinScript: vi.fn() }));

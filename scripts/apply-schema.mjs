@@ -32,3 +32,4 @@ if (articles.size && !articles.has('public_id') && !articles.has('completed_at')
   throw new Error('Hosted-translation migration is partially applied. Both columns are required.');
 }
 execute(['--file=schema.sql', '--yes']);
+execute(['--file=migration_009_rich_translation_requests.sql', '--yes']);

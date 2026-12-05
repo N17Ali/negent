@@ -1,173 +1,137 @@
-import { describe, expect, it, vi } from 'vitest';
-import { extractTranslationSections, fetchTranslationSource, processTranslation, renderTranslationSection, serveTranslation, translationUrl } from './translation';
-import type { Env } from '../types';
-import { sendTranslationDocument } from './telegram';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { fetchTranslationPage, serveTranslation, translationUrl } from './translation';
+import { extractRichArticle, protectedText, restoreTranslation, richParts } from './richArticle';
+import { sendRichArticlePart } from './telegram';
 
-describe('full article translation', () => {
-  it('serves stored HTML and returns 404 for an evicted link', async () => {
+const source = 'https://news.example.com/story';
+const render = (html: string, url = source, title = '') => {
+  const article = extractRichArticle(html, url, title);
+  return richParts(article, article.units.map(({ text }) => text), url);
+};
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe('article extraction and Telegram Rich Message', () => {
+  it('keeps the article headline, order, table, list, links, code, image and caption outside the model', () => {
+    const article = extractRichArticle(
+      '<nav>Menu</nav><article><h1>Read this</h1><div class="newsletter-box">Sign up</div>'
+      + '<p>First paragraph with <a href="/reference">a reference</a>.</p><h2>Results</h2>'
+      + '<pre><code class="language-python">if a &lt; b:\n  print(a)</code></pre>'
+      + '<figure><img data-src="/figure.png" src="data:image/gif;base64,aa"><figcaption>Chart caption</figcaption></figure>'
+      + '<table><tbody><tr><th>Model</th><td>32 ms</td></tr></tbody></table><ul><li>Result</li></ul></article>',
+      source,
+    );
+    expect(article.units.map(({ text }) => text)).toEqual([
+      'Read this', 'First paragraph with', 'a reference', 'Results', 'Chart caption', 'Model', '32 ms', 'Result',
+    ]);
+    const translations = article.units.map(({ text }) => text === 'Read this' ? '<عنوان>' : text);
+    const [part] = richParts(article, translations, source);
+    expect(part.html).toContain('<h1>&lt;عنوان&gt;</h1>');
+    expect(part.html).toContain('<a href="https://news.example.com/reference">a reference</a>');
+    expect(part.html).toContain('<pre><code class="language-python">if a &lt; b:\n  print(a)</code></pre>');
+    expect(part.html).toContain('<figure><img src="https://news.example.com/figure.png"><figcaption>Chart caption</figcaption></figure>');
+    expect(part.html).toContain('<table><tr><th>Model</th><td>32 ms</td></tr></table><ul><li>Result</li></ul>');
+    expect(part.html.indexOf('<pre>')).toBeLessThan(part.html.indexOf('<figure>'));
+    expect(part.html).not.toContain('Sign up');
+  });
+
+  it('uses The Verge body components without related articles', () => {
+    const [part] = render('<article><h1>Iron Man</h1><div>Subscribe</div>'
+      + '<div class="duet--article--article-body-component"><p>First paragraph.</p></div>'
+      + '<div class="related"><p>Related article.</p></div>'
+      + '<div class="duet--article--article-body-component"><p>Last paragraph.</p></div></article>',
+    'https://www.theverge.com/games/example');
+    expect(part.html).toContain('<h1>Iron Man</h1><p>First paragraph.</p><p>Last paragraph.</p>');
+    expect(part.html).not.toMatch(/Related article|Subscribe/);
+  });
+
+  it('keeps the original Verge cover and removes the Latent Space sponsor block', () => {
+    const [verge] = render('<head><meta property="og:image" content="https://images.example.com/cover.jpg?x=1&amp;y=2"></head>'
+      + '<article><h1>Headline</h1><div class="duet--article--article-body-component"><p>Body</p></div></article>',
+    'https://www.theverge.com/fixture');
+    expect(verge.html).toContain('<img src="https://images.example.com/cover.jpg?x=1&amp;y=2">');
+    const [latent] = render('<article><h1>Podcast</h1><p>First paragraph.</p><p><b>Sponsored by Deepgram</b></p>'
+      + '<p><a href="https://deepgram.com">Sponsor copy</a></p><p><b>Chapters</b></p>'
+      + '<p>0:00 Introduction<br>1:48 Deepgram<br>3:33 Cold open</p></article>', 'https://latent.space/p/fixture');
+    expect(latent.html).toContain('3:33 Cold open');
+    expect(latent.html).not.toMatch(/Deepgram|Sponsor copy/);
+  });
+
+  it('keeps static SVG charts in a sanitized attachment and links interactive media to the source', () => {
+    const parts = render('<article><h1>Chart article</h1><figure>'
+      + '<svg viewBox="0 0 100 100" onload="bad()"><path d="M 0 0 L 10 10"></path>'
+      + '<foreignObject><iframe src="https://example.com"></iframe></foreignObject></svg>'
+      + '<figcaption>Chart stages</figcaption></figure><iframe src="https://example.com/chart"></iframe></article>');
+    const document = parts.find((part) => part.document)?.document;
+    expect(document).toContain('<svg viewBox="0 0 100 100"><path d="M 0 0 L 10 10"></path></svg>');
+    expect(document).toContain('<figcaption>Chart stages</figcaption>');
+    expect(document).not.toMatch(/onload|foreignObject|iframe/);
+    expect(parts.map(({ html }) => html).join('')).toContain('href="https://example.com/chart"');
+  });
+
+  it('uses an explicit article body and keeps a separate headline', () => {
+    const [part] = render('<body><h1>Headline</h1><p>Subscribe for updates</p>'
+      + '<div itemprop="articleBody"><p>First paragraph.</p><p>Second paragraph.</p></div></body>');
+    expect(part.html).toContain('<h1>Headline</h1><p>First paragraph.</p><p>Second paragraph.</p>');
+    expect(part.html).not.toContain('Subscribe for updates');
+  });
+
+  it('uses the RSS title when the body has no headline', () => {
+    expect(render('<article><h2>Results</h2><p>Paragraph.</p></article>', source, 'Feed title')[0].html)
+      .toContain('<h1>Feed title</h1><h2>Results</h2>');
+    expect(() => render('<body>Only a landing page</body>')).toThrow(/article body/i);
+  });
+
+  it('protects technical terms and numeric values with strict ordered placeholders', () => {
+    const { text, literals } = protectedText('Rust inference at 18.2 ms with a KV cache.');
+    expect(literals).toEqual(['Rust', 'inference', '18.2', 'KV cache']);
+    expect(restoreTranslation(text, literals)).toBe('Rust inference at 18.2 ms with a KV cache.');
+    expect(() => restoreTranslation('[[KEEP_1]] [[KEEP_0]] [[KEEP_2]] [[KEEP_3]]', literals)).toThrow('protected value');
+    expect(() => restoreTranslation('[[KEEP_typo]]', [])).toThrow('protected value');
+  });
+
+  it('splits at block boundaries and retains oversized code as a document part', () => {
+    const paragraph = 'Some measured engineering result. '.repeat(450);
+    const code = 'const a = 1;\n'.repeat(2500);
+    const parts = render(`<article><h1>Long article</h1><p>${paragraph}</p><p>${paragraph}</p><pre><code>${code}</code></pre></article>`);
+    expect(parts.length).toBeGreaterThan(2);
+    expect(parts.filter(({ html }) => html.includes(paragraph.trim()))).toHaveLength(2);
+    expect(parts.find(({ document }) => document)?.document).toContain(code);
+    expect(parts.every(({ html }) => html.length <= 32_768)).toBe(true);
+    expect(parts.every(({ html }) => !html.includes('t.me/iv'))).toBe(true);
+  });
+
+  it('sends Rich HTML and attaches oversized blocks to their own message', async () => {
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json({ result: { message_id: 7 } })));
+    vi.stubGlobal('fetch', fetch);
+    await expect(sendRichArticlePart(1, { html: '<h1>عنوان</h1>' }, 'test', 6))
+      .resolves.toEqual({ status: 'sent', messageId: 7 });
+    expect(fetch.mock.calls[0][0]).toMatch(/\/sendRichMessage$/);
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({
+      chat_id: 1, rich_message: { html: '<h1>عنوان</h1>' }, reply_parameters: { message_id: 6 },
+    });
+    await sendRichArticlePart(1, { html: '<tg-document src="tg://document?id=article-part"></tg-document>', document: '<pre>code</pre>' }, 'test', null);
+    const form = fetch.mock.calls[1][1].body as FormData;
+    expect(JSON.parse(String(form.get('rich_message'))).media[0].media).toEqual({ type: 'document', media: 'attach://part' });
+    expect(await (form.get('part') as unknown as Blob).text()).toBe('<pre>code</pre>');
+  });
+});
+
+describe('legacy reader and public fetching', () => {
+  it('serves existing hosted translations', async () => {
     const first = vi.fn().mockResolvedValueOnce({ document: '<h1>عنوان</h1>' }).mockResolvedValueOnce(null);
-    const bind = vi.fn().mockReturnValue({ first });
-    const db = { prepare: vi.fn().mockReturnValue({ bind }) } as unknown as D1Database;
-    const page = await serveTranslation('id', db);
-    expect(await page.text()).toBe('<h1>عنوان</h1>');
-    expect(page.headers.get('Cache-Control')).toContain('no-store');
-    expect(bind).toHaveBeenCalledWith('id');
+    const db = { prepare: vi.fn().mockReturnValue({ bind: vi.fn().mockReturnValue({ first }) }) } as unknown as D1Database;
+    expect(await (await serveTranslation('id', db)).text()).toBe('<h1>عنوان</h1>');
     expect((await serveTranslation('gone', db)).status).toBe(404);
   });
 
-  it('replies with the hosted Instant View link when a Telegram template is configured', async () => {
-    const id = '1'.repeat(32);
-    const first = vi.fn().mockResolvedValue({
-      url: 'https://example.com/news', chat_id: 17, message_id: 31,
-      document: '<h1>عنوان</h1>', failed: 0, public_id: id,
-    });
-    const statement = { first, run: vi.fn(), bind: vi.fn() };
-    statement.bind.mockReturnValue(statement);
-    const fetchMock = vi.fn().mockResolvedValue(Response.json({ result: { message_id: 42 } }));
-    vi.stubGlobal('fetch', fetchMock);
-    try {
-      await processTranslation({
-        DB: { prepare: vi.fn().mockReturnValue(statement) } as unknown as D1Database,
-        BOT_TOKEN: 'test', GEMINI_API_KEY: 'test', TRANSLATION_PUBLIC_ORIGIN: 'https://negent.example.com',
-        TRANSLATION_INSTANT_VIEW_HASH: 'template',
-      });
-      expect(fetchMock.mock.calls[0][0]).toMatch(/\/sendMessage$/);
-      expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({
-        reply_parameters: { message_id: 31 },
-        text: expect.stringContaining(`https://t.me/iv?url=https%3A%2F%2Fnegent.example.com%2Ftranslations%2F${id}&amp;rhash=template`),
-      });
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-  it('replies in the same tick when the publisher refuses a queued request', async () => {
-    const url = 'https://www.bleepingcomputer.com/news/example/';
-    const first = vi.fn()
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({ url, sections: null, next_section: 0, translated: '' })
-      .mockResolvedValueOnce({ failed: 2 })
-      .mockResolvedValueOnce({ url, chat_id: 17, message_id: 31, document: null, failed: 2 });
-    const run = vi.fn();
-    const statement = { first, run, bind: vi.fn() };
-    statement.bind.mockReturnValue(statement);
-    const prepare = vi.fn().mockReturnValue(statement);
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response('Forbidden', { status: 403 }))
-      .mockResolvedValueOnce(Response.json({ result: { message_id: 42 } }));
-    vi.stubGlobal('fetch', fetchMock);
-    try {
-      await processTranslation({ DB: { prepare }, BOT_TOKEN: 'test' } as unknown as Env);
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      const [endpoint, request] = fetchMock.mock.calls[1];
-      expect(endpoint).toMatch(/\/sendMessage$/);
-      expect(JSON.parse(request.body).reply_parameters).toEqual({ message_id: 31, allow_sending_without_reply: true });
-      expect(JSON.parse(request.body)).toMatchObject({ chat_id: 17, text: expect.stringContaining('اجازه دسترسی') });
-      expect(prepare).toHaveBeenLastCalledWith(expect.stringContaining('DELETE FROM translation_requests'));
-      expect(run).toHaveBeenCalledOnce();
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it('sends only an HTML document and replies to the original message', async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(null, { status: 200 }));
-    vi.stubGlobal('fetch', fetchMock);
-    try {
-      await expect(sendTranslationDocument(17, '<main><h1>عنوان</h1></main>', 'test', 31)).resolves.toBe(true);
-      expect(fetchMock).toHaveBeenCalledOnce();
-      expect(fetchMock.mock.calls[0][0]).toMatch(/\/sendDocument$/);
-      expect(JSON.parse(fetchMock.mock.calls[0][1].body.get('reply_parameters'))).toMatchObject({ message_id: 31 });
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it('uses The Verge body components while excluding surrounding topic cards and related items', () => {
-    const [section] = extractTranslationSections(
-      '<article><div>Follow Gaming</div><h1>Iron Man</h1><div>By Reporter</div>'
-      + '<div class="duet--article--article-body-component"><div><p>First paragraph.</p></div></div>'
-      + '<div>Subscribe</div><div class="duet--article--article-body-component"><p>'
-      + '<a href="https://youtu.be/example">https://youtu.be/example</a> Last paragraph.</p></div>'
-      + '<div>Related articles</div></article>',
-      'https://www.theverge.com/games/example'
-    );
-    expect(section.text).toContain('# Iron Man');
-    expect(section.text).toContain('First paragraph.');
-    expect(section.text).toContain('Last paragraph.');
-    for (const noise of ['Follow Gaming', 'By Reporter', 'Subscribe', 'Related articles', 'https://youtu.be/example']) {
-      expect(section.text).not.toContain(noise);
-    }
-    expect(renderTranslationSection(section.text, section)).toContain('>ویدیو در یوتیوب</a>');
-  });
-
-  it('extracts the headline and article body and renders Markdown and YouTube links', () => {
-    const [section] = extractTranslationSections(
-      '<h1>Outside headline</h1><article><p class="byline">By Writer</p>'
-      + '<nav>Menu</nav><p>Article body</p><footer>Copyright</footer></article>'
-    );
-    expect(section.text).toContain('# Outside headline');
-    expect(section.text).toContain('Article body');
-    for (const noise of ['By Writer', 'Menu', 'Copyright']) expect(section.text).not.toContain(noise);
-    const result = renderTranslationSection('# عنوان\n**متن** [منبع](https://example.com) https://www.youtube.com/watch?v=abc', section);
-    expect(result).toContain('<h1>عنوان</h1>');
-    expect(result).toContain('<strong>متن</strong>');
-    expect(result).toContain('>منبع</a>');
-    expect(result).toContain('>ویدیو در یوتیوب</a>');
-  });
-  it('distinguishes a publisher denial from a parsing or model failure', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('Forbidden', { status: 403 })));
-    try {
-      await expect(fetchTranslationSource('https://www.bleepingcomputer.com/news/example/'))
-        .rejects.toThrow('Publisher denied article access (HTTP 403)');
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-  it('accepts public web origins and strips URL fragments', () => {
-    expect(translationUrl('https://laravel.com/blog/example#code').href)
-      .toBe('https://laravel.com/blog/example');
-    expect(translationUrl('https://www.bleepingcomputer.com/news/example/').hostname)
-      .toBe('www.bleepingcomputer.com');
-    for (const url of [
-      'https://127.0.0.1/', 'https://foo.internal/', 'file:///etc/hosts',
-      'https://laravel.com@127.0.0.1/', 'https://laravel.com:444/',
-    ]) {
-      expect(() => translationUrl(url)).toThrow('Unsupported article origin');
-    }
-  });
-
-  it('validates interleaved code and links in document order', () => {
-    const [section] = extractTranslationSections(
-      '<article><a href="/reference">Reference</a><pre><code>let a = 1</code></pre></article>',
-      'https://example.com/article'
-    );
-    expect(section.text).toContain('[[SOURCE_1]]');
-    expect(renderTranslationSection('منبع [[SOURCE_1]]\n[[SOURCE_0]]', section)).toContain('let a = 1');
-  });
-
-  it('splits a long paragraph without discarding its words', () => {
-    const paragraph = 'A technical point and a measured result. '.repeat(130).trim();
-    const sections = extractTranslationSections(`<article><p>${paragraph}</p></article>`);
-    expect(sections.length).toBeGreaterThan(1);
-    expect(sections.map(({ text }) => text.trim()).join(' ')).toBe(paragraph);
-  });
-
-  it('preserves code and links in an escaped Persian document section', () => {
-    const [section] = extractTranslationSections(
-      '<nav>Menu</nav><article><h2>Benchmark</h2><p>Measured 18 requests.</p>'
-      + '<pre><code>if a &lt; b:\n  print(a)</code></pre>'
-      + '<p><a href="https://example.com/data?x=1&amp;y=2">Data</a></p></article>'
-    );
-    expect(section.text).not.toContain('Menu');
-    expect(section.text).toContain('Measured 18 requests.');
-    const rendered = renderTranslationSection('نتیجه ۱۸ درخواست\n[[SOURCE_0]]\n<script>\n[[SOURCE_1]]', section);
-    expect(rendered).toContain('<pre><code>if a &lt; b:\n  print(a)</code></pre>');
-    expect(rendered).toContain('https://example.com/data?x=1&amp;y=2');
-    expect(rendered).not.toContain('<script>');
-    expect(() => renderTranslationSection('[[SOURCE_1]]', section)).toThrow('source markers');
-  });
-
-  it('rejects pages without an identified article body', () => {
-    expect(() => extractTranslationSections('<body>Only a landing page</body>')).toThrow(/article body/i);
+  it('distinguishes an HTTP denial and disallows private destinations in redirects', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(new Response('Forbidden', { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { Location: 'http://127.0.0.1/' } }));
+    vi.stubGlobal('fetch', fetch);
+    await expect(fetchTranslationPage(source)).rejects.toThrow('Publisher denied article access (HTTP 403)');
+    await expect(fetchTranslationPage(source)).rejects.toThrow('Unsupported article origin');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(translationUrl(`${source}#code`).href).toBe(source);
   });
 });

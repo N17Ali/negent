@@ -1,12 +1,11 @@
 export const MAX_CONTENT_LENGTH = 2000;
 export const MAX_ARTICLE_TEXT_LENGTH = 8000;
-export const MAX_CAPTION_LENGTH = 1020;
-export const MAX_MESSAGE_LENGTH = 4090;
 export const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const GEMMA_MODEL = 'gemma-4-31b-it';
+export const ARTICLE_TRANSLATION_MODEL = 'gemini-4-hydrogen';
+export const ARTICLE_TRANSLATION_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
 export const BATCH_SELECT_SIZE = 150;
-export const SELECT_TOP_N = 3;
 
 export const MIN_RELEVANCE_SCORE = 4;
 
@@ -48,6 +47,8 @@ export const RELEVANT_KEYWORDS: Record<string, string[]> = {
     'stable diffusion', 'midjourney', 'sora', 'dalle', 'grok',
     'language model', 'foundation model', 'inference', 'training data',
     'gpu', 'nvidia', 'tpu', 'attention mechanism', 'token', 'prompt',
+    'model evaluation', 'model training', 'transformers', 'embeddings',
+    'ai safety', 'gpu clusters', 'datacenter', 'data center', 'semiconductor',
   ],
   programming: [
     'programming', 'coding', 'developer', 'software engineer', 'api',

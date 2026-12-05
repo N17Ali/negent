@@ -1,137 +1,13 @@
-import { DeliverableArticle } from '../types';
-import { MAX_CAPTION_LENGTH, MAX_MESSAGE_LENGTH } from '../utils/constants';
+import type { RichPart } from './richArticle';
 
-const RLM = '\u200F';
 
-export async function sendArticle(
-  chatId: number,
-  article: DeliverableArticle,
-  sourceName: string,
-  botToken: string
-): Promise<number | null> {
-  const footer = formatFooter(article, sourceName);
-  const summary = formatSummary(article.summary_fa || '');
-  const action = translationButton(article.id);
-
-  const hasMedia =
-    !!article.media_url && (article.media_type === 'photo' || article.media_type === 'video');
-
-  if (hasMedia) {
-    // A photo/video caption is capped at ~1020 chars. If the whole summary fits, ship
-    // it as the caption (one message). If it doesn't, DON'T truncate it into the caption
-    // (that's what cut the Persian summaries mid-paragraph) — attach the media with a
-    // short caption and send the full summary as its own message below.
-    const caption = `${summary}${footer}`;
-    if (caption.length <= MAX_CAPTION_LENGTH) {
-      const id =
-        article.media_type === 'photo'
-          ? await sendPhoto(chatId, article.media_url!, caption, botToken, action)
-          : await sendVideo(chatId, article.media_url!, caption, botToken, action);
-      if (id !== null) return id;
-      // media failed (e.g. dead image URL) → fall through to a plain text message
-    } else {
-      const shortCaption = footer.trimStart();
-      if (article.media_type === 'photo') {
-        await sendPhoto(chatId, article.media_url!, shortCaption, botToken);
-      } else {
-        await sendVideo(chatId, article.media_url!, shortCaption, botToken);
-      }
-      // The summary is the point — send it in full regardless of whether media attached.
-      // Return this text message's id: it's the one worth quoting with the voice reading.
-      const body = `${summary}${footer}`;
-      return sendMessage(chatId, truncate(body, MAX_MESSAGE_LENGTH), botToken, action);
-    }
-  }
-
-  return sendMessage(chatId, formatMessage(article, sourceName), botToken, action);
-}
-
-function translationButton(id: number) {
-  return { inline_keyboard: [[{ text: 'ترجمه کامل', callback_data: `translate:${id}` }]] };
-}
-
-async function sendPhoto(
-  chatId: number,
-  photoUrl: string,
-  caption: string,
-  token: string,
-  replyMarkup?: ReturnType<typeof translationButton>
-): Promise<number | null> {
-  const resp = await tgFetch(token, 'sendPhoto', {
-    chat_id: chatId,
-    photo: photoUrl,
-    caption,
-    parse_mode: 'HTML',
-    reply_markup: replyMarkup,
-  });
-  if (resp.ok) return messageIdFrom(resp);
-  const data = (await resp.json()) as { description?: string };
-  if (
-    data.description?.includes('wrong file identifier') ||
-    data.description?.includes('failed to get HTTP URL content')
-  ) {
-    return null;
-  }
-  handleTgError(resp.status);
-  return null;
-}
-
-async function sendVideo(
-  chatId: number,
-  videoUrl: string,
-  caption: string,
-  token: string,
-  replyMarkup?: ReturnType<typeof translationButton>
-): Promise<number | null> {
-  const resp = await tgFetch(token, 'sendVideo', {
-    chat_id: chatId,
-    video: videoUrl,
-    caption,
-    parse_mode: 'HTML',
-    reply_markup: replyMarkup,
-  });
-  if (resp.ok) return messageIdFrom(resp);
-  return null;
-}
-
-function formatFooter(article: DeliverableArticle, sourceName: string): string {
-  return `\n\n🔗 <a href="${article.url}">منبع</a> | 📡 ${escapeHtml(sourceName)}`;
-}
-
-function formatMessage(article: DeliverableArticle, sourceName: string): string {
-  const footer = formatFooter(article, sourceName);
-  const summary = formatSummary(article.summary_fa || '');
-  const available = Math.max(0, MAX_MESSAGE_LENGTH - footer.length - 4);
-  const truncated = truncate(summary, available);
-  return `${truncated}${footer}`;
-}
-
-function formatSummary(summary: string): string {
-  const paragraphs = summary.split(/\n\n+/);
-  return paragraphs
-    .map((p) => {
-      const trimmed = p.trim();
-      if (trimmed.startsWith('> ')) {
-        const quoteText = trimmed.slice(2);
-        return `<blockquote>${RLM}${escapeHtmlPreserveLinks(quoteText)}</blockquote>`;
-      }
-      return `${RLM}${escapeHtmlPreserveLinks(trimmed)}`;
-    })
-    .join('\n\n');
-}
-
-function escapeHtmlPreserveLinks(text: string): string {
-  return text
-    .replace(/&(?!(?:amp|lt|gt|quot|#39|#x27);)/g, '&')
-    .replace(/</g, '<')
-    .replace(/>/g, '>');
-}
+type InlineKeyboard = { inline_keyboard: { text: string; callback_data: string }[][] };
 
 export async function sendMessage(
   chatId: number,
   text: string,
   token: string,
-  replyMarkup?: ReturnType<typeof translationButton>,
+  replyMarkup?: InlineKeyboard,
   replyTo?: number | null
 ): Promise<number | null> {
   const resp = await tgFetch(token, 'sendMessage', {
@@ -155,15 +31,43 @@ function replyParameters(messageId?: number | null) {
   return messageId ? { message_id: messageId, allow_sending_without_reply: true } : undefined;
 }
 
-export async function sendTranslationDocument(chatId: number, html: string, token: string, replyTo?: number | null): Promise<boolean> {
-  const form = new FormData();
-  form.append('chat_id', String(chatId));
+export type RichSendResult =
+  | { status: 'sent'; messageId: number }
+  | { status: 'rate_limited'; retryAfter: number }
+  | { status: 'blocked' | 'rejected' | 'unknown'; detail: string };
+
+export async function sendRichArticlePart(
+  chatId: number, part: RichPart, token: string, replyTo: number | null
+): Promise<RichSendResult> {
   const reply = replyParameters(replyTo);
-  if (reply) form.append('reply_parameters', JSON.stringify(reply));
-  form.append('document', new Blob([html], { type: 'text/html;charset=utf-8' }), 'translation-fa.html');
-  const response = await fetch(`https://api.telegram.org/bot${token}/sendDocument`, { method: 'POST', body: form });
-  if (response.ok) return true;
-  return handleTgError(response.status);
+  const body = { chat_id: chatId, rich_message: { html: part.html }, reply_parameters: reply };
+  try {
+    let response: Response;
+    if (part.document) {
+      const form = new FormData();
+      form.append('chat_id', String(chatId));
+      form.append('rich_message', JSON.stringify({
+        ...body.rich_message,
+        media: [{ id: 'article-part', media: { type: 'document', media: 'attach://part' } }],
+      }));
+      if (reply) form.append('reply_parameters', JSON.stringify(reply));
+      form.append('part', new Blob([part.document], { type: 'text/html;charset=utf-8' }), 'article-part-fa.html');
+      response = await fetch(`https://api.telegram.org/bot${token}/sendRichMessage`, {
+        method: 'POST', body: form, signal: AbortSignal.timeout(35_000),
+      });
+    } else {
+      response = await tgFetch(token, 'sendRichMessage', body);
+    }
+    const data = await response.json() as { result?: { message_id?: number }; parameters?: { retry_after?: number }; description?: string };
+    const messageId = data.result?.message_id;
+    if (response.ok && typeof messageId === 'number') return { status: 'sent', messageId };
+    if (response.status === 429) return { status: 'rate_limited', retryAfter: Math.max(1, data.parameters?.retry_after ?? 60) };
+    const detail = data.description ?? `Telegram HTTP ${response.status}`;
+    if (response.status === 403) return { status: 'blocked', detail };
+    return { status: response.status >= 400 && response.status < 500 ? 'rejected' : 'unknown', detail };
+  } catch {
+    return { status: 'unknown', detail: 'Telegram did not confirm delivery' };
+  }
 }
 
 /** Extract message_id from a successful Telegram API response, or null if absent. */
@@ -232,6 +136,7 @@ function tgFetch(token: string, method: string, body: Record<string, unknown>): 
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(35_000),
   });
 }
 
@@ -239,35 +144,5 @@ function handleTgError(status: number): boolean {
   if (status === 403) throw new Error('BLOCKED');
   if (status === 429) throw new Error('RATE_LIMITED');
   return false;
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
-// Truncate without cutting mid-sentence: prefer the last paragraph break, then the
-// last sentence end, then a word boundary, that fits within maxLen (leaving room for
-// the ellipsis). Guards against a negative/zero budget yielding a garbage tail slice.
-function truncate(text: string, maxLen: number): string {
-  if (maxLen <= 0) return '';
-  if (text.length <= maxLen) return text;
-  const budget = maxLen - 3;
-  if (budget <= 0) return text.slice(0, maxLen);
-  const window = text.slice(0, budget);
-  const para = window.lastIndexOf('\n\n');
-  if (para >= budget * 0.5) return window.slice(0, para).trimEnd();
-  const sentence = Math.max(
-    window.lastIndexOf('. '),
-    window.lastIndexOf('؟ '),
-    window.lastIndexOf('! '),
-    window.lastIndexOf('۔ ')
-  );
-  if (sentence >= budget * 0.5) return window.slice(0, sentence + 1).trimEnd();
-  const space = window.lastIndexOf(' ');
-  const cut = space >= budget * 0.5 ? space : budget;
-  return window.slice(0, cut).trimEnd() + '...';
 }
 

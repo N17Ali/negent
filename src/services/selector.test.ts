@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { selectTopArticles } from './selector';
-import { GEMINI_MODEL, GEMMA_MODEL, SELECT_TOP_N } from '../utils/constants';
+import { GEMINI_MODEL, GEMMA_MODEL } from '../utils/constants';
 
 const OK_RESPONSE = (text: string) =>
   ({
@@ -55,12 +55,11 @@ describe('selectTopArticles', () => {
     expect(selected[1].id).toBe(3);
   });
 
-  it('returns important runner-ups in the bucket, excluding selected and invalid ids', async () => {
+  it('keeps only the first selection for each candidate ID', async () => {
     fetchMock.mockResolvedValueOnce(
       OK_RESPONSE(
         JSON.stringify({
-          selected: [{ id: 1, reason: 'top story' }],
-          bucket: [2, 1, 999], // 1 is already selected, 999 isn't a candidate
+          selected: [{ id: 1, reason: 'top story' }, { id: 1, reason: 'duplicate' }],
         })
       )
     );
@@ -69,19 +68,8 @@ describe('selectTopArticles', () => {
       { id: 2, title: 'B', snippet: '', source: 'S' },
       { id: 3, title: 'C', snippet: '', source: 'S' },
     ];
-    const { selected, bucket } = await selectTopArticles(candidates, [], 'KEY');
-    expect(selected.map((s) => s.id)).toEqual([1]);
-    expect(bucket).toEqual([2]);
-  });
-
-  it('returns an empty bucket when the model omits it', async () => {
-    fetchMock.mockResolvedValueOnce(OK_RESPONSE(VALID_SELECTION));
-    const { bucket } = await selectTopArticles(
-      [{ id: 1, title: 'T', snippet: '', source: 'S' }],
-      [],
-      'KEY'
-    );
-    expect(bucket).toEqual([]);
+    const { selected } = await selectTopArticles(candidates, [], 'KEY');
+    expect(selected).toEqual([{ id: 1, reason: 'top story' }]);
   });
 
   it('strips markdown code fences from response', async () => {
@@ -115,8 +103,8 @@ describe('selectTopArticles', () => {
     await selectTopArticles(candidates, [], 'KEY');
     const body = JSON.parse(fetchMock.mock.calls[0][1].body);
     expect(body.systemInstruction).toBeDefined();
-    expect(body.systemInstruction.parts[0].text).toContain('tech news curator');
-    expect(body.systemInstruction.parts[0].text).toContain('Clear YES');
+    expect(body.systemInstruction.parts[0].text).toContain('AI engineer');
+    expect(body.systemInstruction.parts[0].text).toContain('HarnessTax');
     // Article data stays in user content, not system instruction
     expect(body.systemInstruction.parts[0].text).not.toContain(candidates[0].title);
   });
@@ -211,7 +199,7 @@ describe('selectTopArticles', () => {
     ).rejects.toThrow('No selected array in selector response');
   });
 
-  it('limits to SELECT_TOP_N even if more returned', async () => {
+  it('keeps all qualifying selections when there are more than three', async () => {
     fetchMock.mockResolvedValueOnce(
       OK_RESPONSE(
         JSON.stringify({
@@ -226,6 +214,6 @@ describe('selectTopArticles', () => {
       source: 'S',
     }));
     const { selected } = await selectTopArticles(candidates, [], 'KEY');
-    expect(selected).toHaveLength(SELECT_TOP_N);
+    expect(selected).toHaveLength(15);
   });
 });

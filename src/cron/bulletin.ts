@@ -6,7 +6,8 @@ import { AUDIO_CHUNK_CHARS, AUDIO_LANGUAGE_CODE, AUDIO_MODEL, AUDIO_SAMPLE_RATE,
 import { chunkText, synthesizeChunk } from '../services/tts';
 import { concatBytes, pcmToWav } from '../utils/audio';
 import { sendAudio } from '../services/telegram';
-import { processTranslation } from '../services/translation';
+import { processRichTranslation } from '../services/richTranslation';
+import { summarizePending } from './select';
 
 const JOBS_CRON = '* * * * *';
 const PCM_PART_BYTES = 1_800_000;
@@ -154,15 +155,19 @@ function releaseDelivery(db: D1Database, day: string, chatId: number) {
 export async function runBackgroundJobs(env: Env, _force = false, scheduledTime = Date.now()): Promise<void> {
   const now = new Date(scheduledTime);
   const minute = now.getUTCHours() * 60 + now.getUTCMinutes();
+  const bulletinWindow = minute >= 285 && minute < 510;
+  // Give queued stories a turn while leaving odd minutes for requested translations.
+  if (!bulletinWindow && minute % 2 === 0 && await summarizePending(env, 1)) return;
+
   const day = editionDay(now);
   // Prepare from 08:15 Tehran. Continue a stalled edition until 12:00 Tehran.
   try {
-    if (minute >= 285 && minute < 510) {
+    if (bulletinWindow) {
       await prepareBulletin(env);
       await advanceAudio(env, day, minute >= 330);
     }
   } finally {
-    await processTranslation(env);
+    await processRichTranslation(env);
   }
 }
 

@@ -48,7 +48,8 @@ async function selectAndSummarize(
   const recentTitles = recent.map((r) => r.title);
 
   let selectedIds: number[];
-  let bucketIds: number[] = [];
+  const reasons = new Map<number, string>();
+  const deferred = new Set<number>();
   try {
     const candidates: ArticleCandidate[] = rawRows.map((r) => ({
       id: r.id,
@@ -57,23 +58,47 @@ async function selectAndSummarize(
       source: r.source_name || '',
     }));
 
-    const { selected, bucket } = await selectTopArticles(candidates, recentTitles, env.GEMINI_API_KEY);
-    selectedIds = selected.map((s) => s.id);
-    bucketIds = bucket;
+    const first = await selectTopArticles(candidates, recentTitles, env.GEMINI_API_KEY);
+    selectedIds = first.selected.map((s) => s.id);
+    for (const decision of [...first.selected, ...first.rejected]) reasons.set(decision.id, decision.reason);
+    const inspect = first.inspect.slice(0, 6);
+    for (const candidate of first.inspect.slice(6)) deferred.add(candidate.id);
+    const inspected = await Promise.all(inspect.map(async ({ id }) => {
+      const article = rawRows.find((row) => row.id === id)!;
+      const text = await fetchArticleText(article.url);
+      if (!text) {
+        reasons.set(id, 'Full article passage unavailable for selection review');
+        return null;
+      }
+      return { id, title: article.title, source: article.source_name ?? '', snippet: text };
+    }));
+    const review = inspected.filter((candidate) => candidate !== null);
+    if (review.length) {
+      const selectedTitles = first.selected.map(({ id }) => rawRows.find((row) => row.id === id)?.title ?? '');
+      try {
+        const second = await selectTopArticles(review, [...recentTitles, ...selectedTitles], env.GEMINI_API_KEY, true);
+        selectedIds.push(...second.selected.map(({ id }) => id));
+        for (const decision of [...second.selected, ...second.rejected]) reasons.set(decision.id, decision.reason);
+      } catch (error) {
+        for (const candidate of review) deferred.add(candidate.id);
+        console.warn('select: article review deferred', error instanceof Error ? error.message : 'unknown error');
+      }
+    }
 
-    console.log(
-      `select: selector chose ${selectedIds.length} articles: [${selectedIds.join(',')}], ` +
-        `bucketed ${bucketIds.length} for next run: [${bucketIds.join(',')}]`
-    );
+    console.log(`select: selector chose ${selectedIds.length} articles: [${selectedIds.join(',')}]`);
   } catch (err) {
     console.error('select: selector failed:', err instanceof Error ? err.message : err);
     return;
   }
 
-  // Skip everything the selector neither picked nor bucketed. Bucketed articles are left
-  // 'raw' so the next select run reconsiders them alongside newly-fetched candidates.
-  const keep = new Set([...selectedIds, ...bucketIds]);
-  const notSelectedIds = rawRows.map((r) => r.id).filter((id) => !keep.has(id));
+  const keep = new Set(selectedIds);
+  const notSelectedIds = rawRows.map((r) => r.id).filter((id) => !keep.has(id) && !deferred.has(id));
+  if (reasons.size) {
+    const audit = rawRows.filter(({ id }) => reasons.has(id)).map(({ id, url, title }) =>
+      env.DB.prepare('INSERT INTO article_audit (url, title, stage) VALUES (?, ?, ?)')
+        .bind(url, title, `selector_${keep.has(id) ? 'selected' : 'rejected'}: ${reasons.get(id)}`));
+    for (let i = 0; i < audit.length; i += 40) await env.DB.batch(audit.slice(i, i + 40));
+  }
   if (notSelectedIds.length) {
     await markArticlesSkipped(env.DB, notSelectedIds);
     console.log(`select: marked ${notSelectedIds.length} articles as skipped`);
@@ -87,15 +112,12 @@ async function selectAndSummarize(
   await markArticlesSelected(env.DB, selectedIds);
 }
 
-async function summarizePending(env: Env): Promise<void> {
-
-  const { results: selectedArticles } = await getSelectedArticles(env.DB);
-  if (!selectedArticles.length) {
-    console.log('select: no selected articles found after marking');
-    return;
-  }
+export async function summarizePending(env: Env, limit = 3): Promise<boolean> {
+  const { results: selectedArticles } = await getSelectedArticles(env.DB, limit);
+  if (!selectedArticles.length) return false;
 
   let succeeded = 0;
+  let processed = false;
   for (const article of selectedArticles) {
     const lock = await lockArticle(env.DB, article.id);
     if (!lock.meta.changes) {
@@ -103,25 +125,30 @@ async function summarizePending(env: Env): Promise<void> {
       continue;
     }
 
+    processed = true;
     console.log(`select: summarizing article ${article.id} "${article.title}"`);
 
     // Fetch the full article body for the summarizer; the RSS teaser is often too
     // short to contain the key facts (numbers, records). Fall back to the teaser
     // if the page fetch yields nothing useful or is shorter than what we have.
     const teaser = article.content_snippet || '';
-    const fullText = await fetchArticleText(article.url);
-    const contentForSummary = fullText && fullText.length > teaser.length ? fullText : teaser;
-    console.log(
-      `select: article ${article.id} content ${contentForSummary.length} chars ` +
-        `(${contentForSummary === teaser ? 'teaser' : 'full page'})`
-    );
+    const pageText = await fetchArticleText(article.url);
+    const usablePageText = pageText && pageText.length > teaser.length ? pageText : null;
+    if (!usablePageText) {
+      console.warn('select: using feed excerpt for summary and audio', {
+        articleId: article.id,
+        source: article.source_name,
+        reason: pageText ? 'page_not_longer_than_excerpt' : 'page_unavailable',
+      });
+    }
 
     try {
       const result = await summarizeAndTranslate(
         article.title,
-        contentForSummary,
+        usablePageText ?? teaser,
         article.source_name || '',
-        env.GEMINI_API_KEY
+        env.GEMINI_API_KEY,
+        { summaryOnly: usablePageText === null }
       );
       console.log(
         `select: article ${article.id} [${result.category}|${result.relevance_score}] done`
@@ -130,7 +157,7 @@ async function summarizePending(env: Env): Promise<void> {
         env.DB,
         article.id,
         result.summary,
-        result.full_fa,
+        usablePageText ? result.full_fa : null,
         result.category,
         result.relevance_score
       );
@@ -143,6 +170,7 @@ async function summarizePending(env: Env): Promise<void> {
   }
 
   console.log(`select: summarized ${succeeded}/${selectedArticles.length} articles`);
+  return processed;
 }
 
 registerCron('30 5,6,7,8,9,10,11,12,13,14,15,16 * * *', (env, force) => selectCron(env, force));

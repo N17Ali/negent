@@ -15,9 +15,11 @@ export async function summarizeAndTranslate(
   title: string,
   content: string,
   sourceName: string,
-  apiKey: string
+  apiKey: string,
+  { summaryOnly = false }: { summaryOnly?: boolean } = {}
 ): Promise<GeminiResult> {
-  return withModelFallback((model) => callModel(model, title, content, sourceName, apiKey), 'gemini');
+  const systemInstruction = summaryOnly ? EXCERPT_INSTRUCTION : buildSystemInstruction();
+  return withModelFallback((model) => callModel(model, title, content, sourceName, apiKey, systemInstruction), 'gemini');
 }
 
 async function callModel(
@@ -25,10 +27,10 @@ async function callModel(
   title: string,
   content: string,
   sourceName: string,
-  apiKey: string
+  apiKey: string,
+  systemInstruction: string
 ): Promise<GeminiResult> {
   const prompt = buildPrompt(title, content, sourceName);
-  const systemInstruction = buildSystemInstruction();
   const url = buildGeminiUrl(model);
   const body = buildGeminiBody(prompt, 0.3, 8192, 'application/json', systemInstruction);
   const retry: RetryOptions = { ...RETRY, label: model };
@@ -36,13 +38,21 @@ async function callModel(
   return callAndParse(url, apiKey, body, parseResult, 'Gemini', retry);
 }
 
+const EXCERPT_INSTRUCTION = `Translate the supplied news excerpt into concise, informal Persian.
+Use the title for context and use only facts present in the input. If the excerpt is empty, use only the headline.
+Preserve concrete facts, names, and numbers. Keep technical terms in English.
+Use short sentences and up to three paragraphs separated by blank lines, under 900 characters in total.
+Categorize into ai, programming, or gaming and assign an importance score from 1 to 5.
+A well-supported analysis with original findings or broadly useful insights can score 4 or 5.
+Return only JSON with the fields summary, category, and relevance_score.`;
+
 function buildSystemInstruction(): string {
   return `You are a Persian tech news translator and summarizer.
 
 ## Task
 
 1. Categorize into exactly ONE: "ai", "programming", or "gaming"
-2. Rate importance 1-5 (for display only)
+2. Rate importance 1-5. A well-supported analysis with original findings or broadly useful insights can score 4 or 5, even without a new announcement.
 3. Summarize in 2-4 paragraphs (field "summary")
 4. Produce a Persian rendering of the article for reading aloud, capped in length (field "full_fa")
 

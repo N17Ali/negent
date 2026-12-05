@@ -1,137 +1,91 @@
-import { Env } from '../types';
-import { sendArticle, sendAudio } from '../services/telegram';
+import type { Env } from '../types';
+import { sendAudio } from '../services/telegram';
 import { generateAudio } from '../services/tts';
+import { deliverRichTranslation } from '../services/richTranslation';
+import type { RichPart } from '../services/richArticle';
 import { registerCron } from '../utils/cronRegistry';
-import {
-  getUndeliveredArticles,
-  getActiveSubscribers,
-  getSubscriberMessageCount,
-  markDelivered,
-  logDelivery,
-  deactivateSubscriber,
-} from '../db';
 import { MAX_MESSAGES_PER_HOUR, SEND_AUDIO } from '../utils/constants';
 import { isWithinDeliveryHours } from '../utils/time';
 
-/**
- * Deliver ONE ready article and return whether anything was sent. Runs on its own cron
- * (cron/deliver.ts is dispatched at the :05,:15,… interleave between fetch ticks), so each
- * article ships in a separate Worker invocation — the voice synthesis (slow, CPU-heavy)
- * never has to share a run with fetch or with another article's audio, which is what kept
- * tripping the `exceededCpu` invocation limit before.
- *
- * The TEXT is sent FIRST (and the article marked delivered), then the voice is generated and
- * sent as a reply that quotes each subscriber's text message. Ordering matters: a full voice
- * pass can take ~a minute and the Live API sometimes stalls a turn, and a single Worker
- * invocation cannot hold that long — awaiting it inline gets `canceled` on client disconnect,
- * and deferring it past response end gets the `waitUntil() ... cancelled` time-limit. Either
- * way the audio can die; sending text first guarantees the summary always ships and the
- * article is never silently lost to a slow/stalled synthesis. The voice is pure best-effort
- * and arrives a few seconds later, threaded under the text.
- *
- * Rate limit: a subscriber still receives at most MAX_MESSAGES_PER_HOUR (3) articles in any
- * rolling hour — enforced here per tick via the delivery_log count, so the more frequent
- * delivery cron cannot exceed the cap.
- */
 export async function deliverCron(env: Env, force = false): Promise<boolean> {
-  if (!force && !isWithinDeliveryHours()) {
-    return false;
+  if (!force && !isWithinDeliveryHours()) return false;
+  const db = env.DB;
+
+  // Reconcile confirmed messages even if the previous invocation stopped before the article log.
+  await db.batch([
+    db.prepare(`INSERT INTO delivery_log (article_id, chat_id, success)
+      SELECT a.id, d.chat_id, 1 FROM articles a JOIN rich_article_links l ON l.article_id = a.id
+      JOIN rich_article_deliveries d ON d.url = l.url AND d.request_id = 0 AND d.status = 'complete'
+      WHERE a.delivered = 0 AND NOT EXISTS (
+        SELECT 1 FROM delivery_log log WHERE log.article_id = a.id AND log.chat_id = d.chat_id AND log.success = 1
+      )`),
+    db.prepare(`UPDATE articles AS a SET delivered = 1, delivered_at = datetime('now')
+      WHERE a.delivered = 0 AND EXISTS (SELECT 1 FROM delivery_log log WHERE log.article_id = a.id AND log.success = 1)
+        AND EXISTS (SELECT 1 FROM rich_article_links l WHERE l.article_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM subscribers s WHERE s.is_active = 1 AND NOT EXISTS (
+          SELECT 1 FROM rich_article_links l JOIN rich_article_deliveries d ON d.url = l.url
+          WHERE l.article_id = a.id AND d.chat_id = s.chat_id AND d.request_id = 0
+            AND d.status IN ('complete', 'blocked', 'rejected', 'unknown')
+        ))`),
+  ]);
+  const available = `s.is_active = 1 AND (d.status IS NULL OR
+    (d.status = 'pending' AND (d.retry_at IS NULL OR d.retry_at <= datetime('now'))) OR
+    (d.status = 'sending' AND d.lease_at < datetime('now', '-5 minutes')))
+    AND (? OR d.next_part > 0 OR (SELECT COUNT(*) FROM delivery_log log WHERE log.chat_id = s.chat_id AND log.success = 1
+      AND log.sent_at > datetime('now', '-1 hour')) < ${MAX_MESSAGES_PER_HOUR})`;
+  const article = await db.prepare(
+    `SELECT a.id, a.title, a.full_fa, a.summary_fa, t.url, t.parts FROM articles a
+     JOIN rich_article_links l ON l.article_id = a.id JOIN rich_article_translations t ON t.url = l.url
+     WHERE a.delivered = 0 AND t.parts IS NOT NULL AND EXISTS (
+       SELECT 1 FROM subscribers s LEFT JOIN rich_article_deliveries d
+       ON d.url = t.url AND d.chat_id = s.chat_id AND d.request_id = 0 WHERE ${available}
+     ) ORDER BY a.fetched_at, a.id LIMIT 1`
+  ).bind(Number(force)).first<{
+    id: number; title: string; url: string; parts: string; full_fa: string | null; summary_fa: string | null;
+  }>();
+  if (!article) return false;
+
+  const { results: recipients } = await db.prepare(
+    `SELECT s.chat_id FROM subscribers s LEFT JOIN rich_article_deliveries d
+       ON d.url = ? AND d.chat_id = s.chat_id AND d.request_id = 0 WHERE ${available}
+       ORDER BY s.chat_id LIMIT 8`
+  ).bind(article.url, Number(force)).all<{ chat_id: number }>();
+  const parts = JSON.parse(article.parts) as RichPart[];
+  const confirmed: { chatId: number; messageId: number }[] = [];
+  const deadline = Date.now() + 65_000;
+  for (const { chat_id: chatId } of recipients) {
+    if (Date.now() >= deadline) break;
+    const messageId = await deliverRichTranslation(env, article.url, chatId, 0, parts, {
+      articleId: article.id, force, deadline,
+    });
+    if (messageId === null) continue;
+    confirmed.push({ chatId, messageId });
   }
-
-  const { results: subscribers } = await getActiveSubscribers(env.DB);
-  if (!subscribers.length) return false;
-
-  const { results: ready } = await getUndeliveredArticles(env.DB, 1);
-  if (!ready.length) return false;
-  const article = ready[0];
-
-  // Only subscribers still under their hourly cap are eligible this tick. If none are,
-  // leave the article undelivered (delivered=0) and don't waste a voice synthesis — a
-  // later tick will pick it up once the rolling window clears.
-  const eligible: typeof subscribers = [];
-  for (const sub of subscribers) {
-    const sentThisHour = force ? 0 : (await getSubscriberMessageCount(env.DB, sub.chat_id))?.c ?? 0;
-    if (MAX_MESSAGES_PER_HOUR - sentThisHour > 0) {
-      eligible.push(sub);
-    } else {
-      console.log(
-        `deliver: subscriber ${sub.chat_id} rate-limited (${sentThisHour}/${MAX_MESSAGES_PER_HOUR} this hour)`
-      );
-    }
+  if (confirmed.length) {
+    await db.prepare(
+      `UPDATE articles SET delivered = 1, delivered_at = datetime('now') WHERE id = ? AND delivered = 0
+       AND NOT EXISTS (SELECT 1 FROM subscribers s WHERE s.is_active = 1 AND NOT EXISTS (
+         SELECT 1 FROM rich_article_deliveries d WHERE d.url = ? AND d.chat_id = s.chat_id
+           AND d.request_id = 0 AND d.status IN ('complete', 'blocked', 'rejected', 'unknown')
+       ))`
+    ).bind(article.id, article.url).run();
   }
-  if (!eligible.length) {
-    console.log('deliver: all subscribers rate-limited, deferring article');
-    return false;
-  }
-
-  console.log(`deliver: article ${article.id} "${article.title}" → ${eligible.length} subscriber(s)`);
-
-  // Pass 1: send the TEXT to every eligible subscriber and remember each one's message id so
-  // the voice can quote it. Text is fast and reliable; do it before touching the slow voice
-  // path so the summary always ships even if audio later stalls or gets time-limited.
-  const textSent: { chatId: number; messageId: number }[] = [];
-  let anyDelivered = false;
-  for (const sub of eligible) {
+  const narration = article.full_fa || article.summary_fa;
+  if (confirmed.length && SEND_AUDIO && narration) {
     try {
-      const messageId = await sendArticle(sub.chat_id, article, article.source_name || '', env.BOT_TOKEN);
-      const ok = messageId != null;
-      await logDelivery(env.DB, article.id, sub.chat_id, ok);
-      if (!ok) continue;
-      anyDelivered = true;
-      textSent.push({ chatId: sub.chat_id, messageId: messageId as number });
-      console.log(`deliver: article ${article.id} [${article.category}] → ${sub.chat_id} OK`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unknown';
-      if (msg === 'BLOCKED') {
-        console.warn(`deliver: subscriber ${sub.chat_id} blocked the bot`);
-        await deactivateSubscriber(env.DB, sub.chat_id);
-        await logDelivery(env.DB, article.id, sub.chat_id, false, 'blocked');
-      } else if (msg === 'RATE_LIMITED') {
-        console.warn('deliver: Telegram rate limited, stopping');
-        break;
-      } else {
-        console.error(`deliver: article ${article.id} → ${sub.chat_id}: ${msg}`);
-        await logDelivery(env.DB, article.id, sub.chat_id, false, msg);
-      }
-    }
-  }
-
-  // Mark delivered as soon as the text has reached at least one subscriber (matches the prior
-  // any-subscriber semantics), so the article is locked in before the risky voice pass and the
-  // next tick advances even if audio synthesis dies below.
-  if (anyDelivered) {
-    await markDelivered(env.DB, article.id);
-  }
-
-  // Pass 2: best-effort voice. Generate ONCE, then send it as a reply that quotes each
-  // subscriber's text message. If this stalls or the invocation is time-limited, the text is
-  // already delivered — the reader simply misses the audio for this one article.
-  const voiceText = article.full_fa || article.summary_fa;
-  if (textSent.length && SEND_AUDIO && voiceText) {
-    let wav: Uint8Array | null = null;
-    try {
-      wav = await generateAudio(voiceText, article.title, env.GEMINI_API_KEY);
-      if (!wav) console.warn(`deliver: article ${article.id} produced no audio`);
-    } catch (err) {
-      console.error(
-        `deliver: article ${article.id} audio generation failed: ${err instanceof Error ? err.message : err}`
-      );
-    }
-    if (wav) {
-      for (const { chatId, messageId } of textSent) {
+      const wav = await generateAudio(narration, article.title, env.GEMINI_API_KEY);
+      if (wav) for (const { chatId, messageId } of confirmed) {
         try {
           await sendAudio(chatId, wav, article.title, env.BOT_TOKEN, messageId);
-          console.log(`deliver: article ${article.id} audio → ${chatId} OK`);
-        } catch (audioErr) {
-          console.error(
-            `deliver: article ${article.id} audio → ${chatId} failed: ${audioErr instanceof Error ? audioErr.message : audioErr}`
-          );
+        } catch {
+          console.warn('deliver: audio reply failed', { articleId: article.id, chatId });
         }
       }
+    } catch (error) {
+      console.error('deliver: audio failed', error instanceof Error ? error.message : 'unknown error');
     }
   }
-
-  return anyDelivered;
+  return confirmed.length > 0;
 }
 
 registerCron('5-59/10 * * * *', deliverCron);

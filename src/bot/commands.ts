@@ -1,6 +1,6 @@
 import { Env } from '../types';
 import { handleStart, handleStop, handleSources, handleStatus, handleMissed } from './handlers';
-import { queueTranslation } from '../services/translation';
+import { requestRichTranslation } from '../services/richTranslation';
 import { answerCallback } from '../services/telegram';
 
 interface TelegramUpdate {
@@ -20,8 +20,9 @@ export async function handleUpdate(update: TelegramUpdate, env: Env): Promise<vo
     await answerCallback(callback.id, env.BOT_TOKEN);
     const article = await env.DB.prepare('SELECT url FROM articles WHERE id = ?')
       .bind(Number(articleId)).first<{ url: string }>();
-    const replyId = callback.message?.chat.id === callback.from.id ? callback.message.message_id : undefined;
-    await queueTranslation(callback.from.id, article?.url ?? '', env, replyId);
+    if (callback.message?.chat.id === callback.from.id) {
+      await requestRichTranslation(callback.from.id, article?.url ?? '', env, callback.message.message_id);
+    }
     return;
   }
   const msg = update.message;
@@ -31,7 +32,7 @@ export async function handleUpdate(update: TelegramUpdate, env: Env): Promise<vo
   const text = msg.text.trim();
   const translation = /^\/translate(?:@[a-z0-9_]+)?(?:\s+([\s\S]*))?$/i.exec(text);
   if (translation) {
-    await queueTranslation(chatId, translation[1]?.trim() ?? '', env, msg.message_id);
+    await requestRichTranslation(chatId, translation[1]?.trim() ?? '', env, msg.message_id);
     return;
   }
   const username = msg.from?.username || null;
