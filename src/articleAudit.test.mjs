@@ -66,13 +66,14 @@ it('seeding preserves operator activation choices', () => {
     db.exec(await Bun.file('schema.sql').text());
     const seed = await Bun.file('seed.sql').text();
     db.exec(seed);
-    db.query('UPDATE sources SET active = 0 WHERE name = ?').run('Laravel Blog');
+    db.query('UPDATE sources SET active = 0 WHERE name = ?').run('Lobsters');
+    db.query('UPDATE sources SET active = 1 WHERE name = ?').run('React Blog');
     db.exec(seed);
     console.log(JSON.stringify(db.query('SELECT name, active FROM sources WHERE fetch_order >= 10 ORDER BY fetch_order').values()));
   `;
   const rows = JSON.parse(execFileSync('bun', ['-e', script], { encoding: 'utf8' }));
   expect(rows).toContainEqual(['Laravel Blog', 0]);
-  expect(rows).toContainEqual(['Lobsters', 1]);
+  expect(rows).toContainEqual(['Lobsters', 0]);
   expect(rows).toContainEqual(['React Blog', 1]);
   expect(rows).toContainEqual(['Hugging Face Blog', 1]);
 });
@@ -131,7 +132,7 @@ it('translates selected articles without a summary and resumes Rich Message at t
         calls.push(url.pathname);
         if (quota) {
           quota = false;
-          return Response.json({ error: { message: 'quota' } }, { status: 429 });
+          return Response.json({ error: { message: 'upstream timeout' } }, { status: 524 });
         }
         const { text_units } = JSON.parse(JSON.parse(request.body).contents[0].parts[0].text);
         const text = JSON.stringify({ translations: text_units.map(({ id }) => ({ id, text: id ? 'بدنه' : 'تیتر' })) });

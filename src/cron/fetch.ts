@@ -1,16 +1,18 @@
-import { Env } from '../types';
-import { parseFeed, computeUrlHash } from '../services/rss';
-import { getNextSource, advanceSourceOrder, batchInsertArticles, ArticleInsert, cleanupOldArticles, pruneArticleAudit, recordFilteredArticles, PRIORITY_FEEDS } from '../db';
+import { Env, type Source } from '../types';
+import { parseFeed, computeUrlHash, parsePubDate } from '../services/rss';
+import { getNextSource, getDueNewsSources, advanceSourceOrder, batchInsertArticles, ArticleInsert, cleanupOldArticles, pruneArticleAudit, recordFilteredArticles, PRIORITY_FEEDS } from '../db';
 import { isRelevantArticle } from '../utils/filter';
 import { MAX_ARTICLE_AGE_HOURS } from '../utils/constants';
 import { registerCron } from '../utils/cronRegistry';
 import { readResponseText } from '../utils/responseText';
+import { runEditorial } from './editorial';
 
 const SPECIALIZED_FEEDS = [
   'https://feeds.feedburner.com/ign/news', 'https://www.eurogamer.net/feed', 'https://www.rockpapershotgun.com/feed',
   'https://laravel.com/feed', 'https://blog.rust-lang.org/feed.xml', 'https://go.dev/blog/feed.atom',
   'https://react.dev/rss.xml', 'https://nextjs.org/feed.xml', 'https://nodejs.org/en/feed/blog.xml',
   'https://www.djangoproject.com/rss/weblog/', 'https://rubyonrails.org/feed.xml', 'https://devblogs.microsoft.com/dotnet/feed/',
+  'https://www.cncf.io/feed/',
 ];
 
 export async function fetchCron(env: Env): Promise<void> {
@@ -27,12 +29,22 @@ export async function fetchCron(env: Env): Promise<void> {
     console.error('fetch: cleanup failed (continuing):', err instanceof Error ? err.message : err);
   }
 
-  const source = await getNextSource(env.DB);
-  if (!source) {
-    console.log('fetch: no active sources');
-    return;
+  const editorial = env.EDITORIAL_V2 === 'true';
+  const source = await getNextSource(env.DB, editorial);
+  if (!editorial) {
+    if (source) await fetchSource(env, source);
+  } else {
+    const { results: fast } = await getDueNewsSources(env.DB);
+    const outcomes = await Promise.allSettled([
+      ...(source ? [fetchSource(env, source)] : []),
+      ...fast.map((feed) => fetchSource(env, feed, true)),
+    ]);
+    for (const outcome of outcomes) if (outcome.status === 'rejected') console.warn('fetch: source processing failed', String(outcome.reason));
+    await runEditorial(env);
   }
+}
 
+async function fetchSource(env: Env, source: Source, fast = false) {
   let xml: string;
   try {
     console.log(`fetch: ${source.name} → ${source.url}`);
@@ -42,13 +54,13 @@ export async function fetchCron(env: Env): Promise<void> {
     });
     if (!resp.ok) {
       console.warn(`fetch: ${source.name} returned HTTP ${resp.status}`);
-      await advanceSourceOrder(env.DB, source.id, false);
+      await advanceSourceOrder(env.DB, source.id, false, fast);
       return;
     }
     xml = await readResponseText(resp, 3_000_000);
   } catch (err) {
     console.error(`fetch: ${source.name} failed:`, err instanceof Error ? err.message : err);
-    await advanceSourceOrder(env.DB, source.id, false);
+    await advanceSourceOrder(env.DB, source.id, false, fast);
     return;
   }
 
@@ -68,13 +80,14 @@ export async function fetchCron(env: Env): Promise<void> {
       continue;
     }
     const urlHash = await computeUrlHash(item.link);
+    const publication = parsePubDate(item.pubDate);
     toInsert.push({
       sourceId: source.id,
       urlHash,
       url: item.link,
       title: item.title,
       contentSnippet: item.description || null,
-      publishedAt: item.pubDate,
+      publishedAt: publication === null ? null : new Date(publication).toISOString().slice(0, 19).replace('T', ' '),
     });
   }
 
@@ -92,7 +105,7 @@ export async function fetchCron(env: Env): Promise<void> {
   console.log(
     `fetch: ${source.name} inserted ${inserted} new, skipped ${skipped} irrelevant`
   );
-  await advanceSourceOrder(env.DB, source.id);
+  await advanceSourceOrder(env.DB, source.id, true, fast);
 }
 
 registerCron('*/10 * * * *', fetchCron);

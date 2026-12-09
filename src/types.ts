@@ -1,7 +1,22 @@
 export interface Env {
   DB: D1Database;
   BOT_TOKEN: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
+  OPERATIONS_TOKEN?: string;
   GEMINI_API_KEY: string;
+  GEMINI_SELECTION_QUOTAS?: string;
+  GEMINI_TRANSLATION_QUOTAS?: string;
+  GEMINI_EXTRACTION_QUOTAS?: string;
+  GEMINI_ARTICLE_LINK_QUOTAS?: string;
+  AGENTIC_CONTEXT_AUTO_APPROVE?: string;
+  AGENTIC_TRANSLATION_QA?: string;
+  NEGENT_SHADOW_MODE?: string;
+  AGENTIC_READING_BRIEF?: string;
+  AGENTIC_CONTEXT_SOURCES?: string;
+  AGENTIC_PUBLICATION_HOSTS?: string;
+  GEMINI_BACKGROUND_TEXT_QUOTAS?: string;
+  GEMINI_LIVE_QUOTAS?: string;
+  EDITORIAL_V2?: string;
 }
 
 export interface Source {

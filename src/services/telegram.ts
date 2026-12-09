@@ -19,12 +19,14 @@ export async function sendMessage(
     reply_parameters: replyParameters(replyTo),
   });
   if (resp.ok) return messageIdFrom(resp);
+  if (resp.status >= 500) throw new Error('Telegram temporarily unavailable');
   handleTgError(resp.status);
   return null;
 }
 
 export async function answerCallback(id: string, token: string): Promise<void> {
-  await tgFetch(token, 'answerCallbackQuery', { callback_query_id: id });
+  const response = await tgFetch(token, 'answerCallbackQuery', { callback_query_id: id });
+  if (response.status === 429 || response.status >= 500) throw new Error('Telegram temporarily unavailable');
 }
 
 function replyParameters(messageId?: number | null) {
@@ -36,11 +38,37 @@ export type RichSendResult =
   | { status: 'rate_limited'; retryAfter: number }
   | { status: 'blocked' | 'rejected' | 'unknown'; detail: string };
 
+async function telegramDeliveryResult(response: Response): Promise<RichSendResult> {
+  const data = await response.json() as { result?: { message_id?: number }; parameters?: { retry_after?: number }; description?: string };
+  const messageId = data.result?.message_id;
+  if (response.ok && typeof messageId === 'number') return { status: 'sent', messageId };
+  if (response.status === 429) return { status: 'rate_limited', retryAfter: Math.max(1, data.parameters?.retry_after ?? 60) };
+  const detail = data.description ?? `Telegram HTTP ${response.status}`;
+  if (response.status === 403) return { status: 'blocked', detail };
+  return { status: response.status >= 400 && response.status < 500 ? 'rejected' : 'unknown', detail };
+}
+
+export async function sendNewsMessage(chatId: number, summary: string, url: string, token: string): Promise<RichSendResult> {
+  const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  try {
+    const source = new URL(url);
+    if (source.protocol !== 'https:' && source.protocol !== 'http:') return { status: 'rejected', detail: 'Unsupported source URL' };
+    const response = await tgFetch(token, 'sendMessage', {
+      chat_id: chatId, parse_mode: 'HTML',
+      text: `<b>خبر مهم</b>\n\n${escape(summary)}\n\n<a href="${escape(source.href)}">منبع</a>`,
+      link_preview_options: { is_disabled: true },
+    }, 8_000);
+    return await telegramDeliveryResult(response);
+  } catch {
+    return { status: 'unknown', detail: 'Telegram did not confirm delivery' };
+  }
+}
+
 export async function sendRichArticlePart(
   chatId: number, part: RichPart, token: string, replyTo: number | null
 ): Promise<RichSendResult> {
   const reply = replyParameters(replyTo);
-  const body = { chat_id: chatId, rich_message: { html: part.html }, reply_parameters: reply };
+  const body = { chat_id: chatId, rich_message: { html: part.html, is_rtl: true }, reply_parameters: reply };
   try {
     let response: Response;
     if (part.document) {
@@ -58,13 +86,7 @@ export async function sendRichArticlePart(
     } else {
       response = await tgFetch(token, 'sendRichMessage', body);
     }
-    const data = await response.json() as { result?: { message_id?: number }; parameters?: { retry_after?: number }; description?: string };
-    const messageId = data.result?.message_id;
-    if (response.ok && typeof messageId === 'number') return { status: 'sent', messageId };
-    if (response.status === 429) return { status: 'rate_limited', retryAfter: Math.max(1, data.parameters?.retry_after ?? 60) };
-    const detail = data.description ?? `Telegram HTTP ${response.status}`;
-    if (response.status === 403) return { status: 'blocked', detail };
-    return { status: response.status >= 400 && response.status < 500 ? 'rejected' : 'unknown', detail };
+    return await telegramDeliveryResult(response);
   } catch {
     return { status: 'unknown', detail: 'Telegram did not confirm delivery' };
   }
@@ -81,18 +103,16 @@ async function messageIdFrom(resp: Response): Promise<number | null> {
 }
 
 /**
- * Upload a WAV voice reading as a Telegram audio message. Best-effort — returns false
- * on ordinary failures and only throws BLOCKED/RATE_LIMITED (same contract as the other
- * senders) so the caller can react. Uses multipart/form-data via the built-in FormData
- * (no deps). sendAudio (not sendVoice) because sendVoice requires OGG/Opus, while a
- * WAV plays inline as audio.
+ * Upload an MP3 reading as a Telegram audio message. Returns false
+ * on definitive rejection. Throws on rate limits, blocked recipients, or an ambiguous
+ * server failure so scheduled callers can decide whether to retry.
  *
  * The upload filename is derived from the title so Telegram (e.g. macOS) shows the
  * article name instead of a generic "negent.wav"; `performer` tags the artist as negent.
  */
 export async function sendAudio(
   chatId: number,
-  wav: Uint8Array,
+  mp3: Uint8Array,
   title: string,
   token: string,
   replyToMessageId?: number
@@ -109,15 +129,17 @@ export async function sendAudio(
   }
   form.append(
     'audio',
-    new Blob([wav], { type: 'audio/wav' }),
-    `${audioFileName(title)}.wav`
+    new Blob([mp3], { type: 'audio/mpeg' }),
+    `${audioFileName(title)}.mp3`
   );
 
   const resp = await fetch(`https://api.telegram.org/bot${token}/sendAudio`, {
     method: 'POST',
     body: form,
+    signal: AbortSignal.timeout(35_000),
   });
   if (resp.ok) return true;
+  if (resp.status >= 500) throw new Error('Telegram did not confirm audio delivery');
   return handleTgError(resp.status);
 }
 
@@ -131,12 +153,12 @@ function audioFileName(title: string): string {
   return cleaned || 'negent';
 }
 
-function tgFetch(token: string, method: string, body: Record<string, unknown>): Promise<Response> {
+function tgFetch(token: string, method: string, body: Record<string, unknown>, timeout = 35_000): Promise<Response> {
   return fetch(`https://api.telegram.org/bot${token}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(35_000),
+    signal: AbortSignal.timeout(timeout),
   });
 }
 

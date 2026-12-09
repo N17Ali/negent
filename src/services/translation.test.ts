@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fetchTranslationPage, serveTranslation, translationUrl } from './translation';
-import { extractRichArticle, protectedText, restoreTranslation, richParts } from './richArticle';
+import { extractRichArticle, protectedText, restoreTranslation, richParts, withReadingBrief, removableChromeUnits, removeChromeUnits } from './richArticle';
 import { sendRichArticlePart } from './telegram';
 
 const source = 'https://news.example.com/story';
@@ -12,6 +12,24 @@ const render = (html: string, url = source, title = '') => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('article extraction and Telegram Rich Message', () => {
+  it('only exposes standalone chrome for removal and preserves editorial slot order', () => {
+    const article = extractRichArticle(
+      '<article><h1>Title</h1><p>First paragraph.</p><p>Advertisement</p><p>Final paragraph.</p></article>', source,
+    );
+    expect(removableChromeUnits(article)).toEqual([2]);
+    removeChromeUnits(article, [1, 2]);
+    expect(article.units.map(({ id, text }) => [id, text])).toEqual([[0, 'Title'], [1, 'First paragraph.'], [2, 'Final paragraph.']]);
+    expect(richParts(article, article.units.map(({ text }) => text), source)[0].html).not.toContain('Advertisement');
+  });
+  it('adds an escaped reading brief without changing stored delivery part indexes', () => {
+    const parts = [{ html: '<h1>Article</h1>' }, { html: '<p>Part two</p>' }];
+    const shown = withReadingBrief(parts, 'کاربرد <API>\n\nنمونهٔ عملی');
+    expect(shown).toHaveLength(2);
+    expect(shown[0].html).toBe('<h2>چرا ارزش خوندن داره؟</h2><p>کاربرد &lt;API&gt;</p><p>نمونهٔ عملی</p><h1>Article</h1>');
+    expect(shown[1]).toBe(parts[1]);
+    expect(parts[0].html).toBe('<h1>Article</h1>');
+    expect(withReadingBrief([{ html: '<p>Attachment</p>', document: '<html></html>' }], 'خلاصه')[0].document).toBe('<html></html>');
+  });
   it('keeps the article headline, order, table, list, links, code, image and caption outside the model', () => {
     const article = extractRichArticle(
       '<nav>Menu</nav><article><h1>Read this</h1><div class="newsletter-box">Sign up</div>'
@@ -90,6 +108,33 @@ describe('article extraction and Telegram Rich Message', () => {
     expect(() => restoreTranslation('[[KEEP_typo]]', [])).toThrow('protected value');
   });
 
+  it('preserves swarm terminology across casing and plural forms', () => {
+    const source = 'Swarm design and agent swarms.';
+    const { text, literals } = protectedText(source);
+    expect(literals).toEqual(['Swarm', 'swarms']);
+    expect(restoreTranslation(text, literals)).toBe(source);
+  });
+
+  it('pins bilingual introductions and recurring terms across saved article units', () => {
+    const article = extractRichArticle(
+      '<article><h1>Tool Calling and Swarms</h1><p>tool calling with Training Data.</p>'
+      + '<p>Tool Calling in a Multi-Agent System uses Fine-tuning.</p><p>Fine-tuning and hallucination.</p>'
+      + '<pre><code>Tool Calling</code></pre></article>', source,
+    );
+    const saved: typeof article = JSON.parse(JSON.stringify(article));
+    const restored = saved.units.map((unit) => {
+      const { text, literals } = unit.glossary ?? protectedText(unit.text);
+      return restoreTranslation(text, literals);
+    });
+    expect(restored).toEqual([
+      'Tool Calling (فراخوانی ابزار) and Swarms',
+      'tool calling with داده‌های آموزشی.',
+      'Tool Calling in a سیستم چندعاملی (Multi-Agent System) uses Fine-tuning (تنظیم دقیق مدل).',
+      'Fine-tuning and توهم مدل (hallucination).',
+    ]);
+    expect(richParts(saved, restored, source)[0].html).toContain('<code>Tool Calling</code>');
+  });
+
   it('splits at block boundaries and retains oversized code as a document part', () => {
     const paragraph = 'Some measured engineering result. '.repeat(450);
     const code = 'const a = 1;\n'.repeat(2500);
@@ -133,5 +178,16 @@ describe('legacy reader and public fetching', () => {
     await expect(fetchTranslationPage(source)).rejects.toThrow('Unsupported article origin');
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(translationUrl(`${source}#code`).href).toBe(source);
+  });
+
+  it('stops before fetching a redirected publisher outside the approved release list', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, {
+      status: 302, headers: { Location: 'https://other.example/article' },
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(fetchTranslationPage('https://approved.example/article', (url) =>
+      url.hostname === 'approved.example',
+    )).rejects.toThrow('Publisher denied');
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 });

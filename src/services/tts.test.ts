@@ -1,5 +1,21 @@
 import { describe, it, expect, vi } from 'vitest';
-import { chunkText, prepareNarrationText, synthesizeChunk, trimToSentence } from './tts';
+import { chunkText, generateAudio, prepareNarrationText, synthesizeChunk, trimToSentence } from './tts';
+import { AUDIO_MODEL } from '../utils/constants';
+
+it('reserves the Live setup and narration before opening a WebSocket', async () => {
+  const fetchMock = vi.fn().mockResolvedValue({ status: 429 });
+  const reserve = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  vi.stubGlobal('fetch', fetchMock);
+  try {
+    await expect(synthesizeChunk('خبر', 'test', reserve)).rejects.toThrow('MODEL_QUOTA_UNAVAILABLE');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(reserve).toHaveBeenCalledWith(AUDIO_MODEL, expect.stringContaining('خبر'));
+    await expect(synthesizeChunk('خبر', 'test', reserve)).rejects.toThrow('MODEL_QUOTA_UNAVAILABLE');
+    expect(fetchMock).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 it('allows audio to finish beyond 30 seconds if audio frames keep arriving', async () => {
   vi.useFakeTimers();
@@ -17,6 +33,19 @@ it('allows audio to finish beyond 30 seconds if audio frames keep arriving', asy
     await expect(audio).resolves.toEqual(Uint8Array.of(1, 2));
   } finally {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('reserves a fresh session before retrying an audio chunk', async () => {
+  const fetchMock = vi.fn().mockResolvedValue({ status: 503 });
+  const reserve = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+  vi.stubGlobal('fetch', fetchMock);
+  try {
+    await expect(generateAudio('خبر', 'test', reserve)).rejects.toThrow('MODEL_QUOTA_UNAVAILABLE');
+    expect(reserve).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  } finally {
     vi.unstubAllGlobals();
   }
 });

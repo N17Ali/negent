@@ -1,19 +1,33 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { articleHtmlToText, extractArticleContent, fetchArticleText } from './extract';
 
-const HTML_RESPONSE = (body: string) =>
-  ({
-    ok: true,
-    status: 200,
-    headers: { get: (h: string) => (h.toLowerCase() === 'content-type' ? 'text/html; charset=utf-8' : null) },
-    text: async () => body,
-  }) as unknown as Response;
+const HTML_RESPONSE = (body: string) => new Response(body, {
+  headers: { 'Content-Type': 'text/html; charset=utf-8' },
+});
 
 function readArticle(html: string, limit?: number) {
   return articleHtmlToText(extractArticleContent(html)?.body ?? '', limit);
 }
 
 describe('article extraction', () => {
+  it('excludes recommendation and advertisement widgets while retaining editorial prose', () => {
+    const body = '<p>The recommendation algorithm uses a ranking model.</p>'
+      + '<div class="recommendation-card"><p>Read another story.</p></div>'
+      + '<div class="advertisement-label">Advertisement</div>'
+      + '<p>The article continues here.</p>';
+    expect(readArticle(`<article><h1>Ranking model</h1>${body}</article>`))
+      .toBe('The recommendation algorithm uses a ranking model.\nThe article continues here.');
+  });
+
+  it('extracts Bauer posts with a bare body without pulling in related tags or the site menu', () => {
+    const html = '<body><p><a href="#nav-menu">Menu</a></p><h1>Post-Quantum GitHub SSH</h1>'
+      + '<nav id="TableOfContents">Contents</nav><p>Article body.</p><pre><code>ssh -V</code></pre>'
+      + '<p><strong>Related tags:</strong></p><ul><li>howto</li></ul><i>email comments to the author</i>'
+      + '<h2><a id="nav-menu">site menu</a></h2></body>';
+    expect(extractArticleContent(html, 'https://bauer.codes/post/2026/12/post-quantum-github-ssh/', true))
+      .toEqual({ title: 'Post-Quantum GitHub SSH', body: '<p>Article body.</p><pre><code>ssh -V</code></pre>' });
+    expect(extractArticleContent(html, 'https://bauer.codes/', true)).toBeNull();
+  });
   it('prefers the <article> region over surrounding chrome', () => {
     const html = `<html><body>
       <nav>Home About Contact</nav>
@@ -89,6 +103,20 @@ describe('fetchArticleText', () => {
     );
     const text = await fetchArticleText('https://example.com/post');
     expect(text).toBe('Full story body.');
+  });
+
+  it('rejects an oversized HTML body without treating the prefix as a complete article', async () => {
+    const body = '<article><p>Readable prefix.</p>' + 'آ'.repeat(1_000_000) + '</article>';
+    fetchMock.mockResolvedValueOnce(HTML_RESPONSE(body));
+    expect(await fetchArticleText('https://example.com/post')).toBeNull();
+  });
+
+  it('does not use a paywall preview to review or summarize a full article', async () => {
+    fetchMock.mockResolvedValueOnce(HTML_RESPONSE(
+      '<script type="application/ld+json">{"isAccessibleForFree":false}</script>'
+      + '<article><p>Readable preview.</p><div class="paywall-gate">Subscribe</div></article>',
+    ));
+    expect(await fetchArticleText('https://example.com/post')).toBeNull();
   });
 
   it('sends a User-Agent and an abort signal', async () => {

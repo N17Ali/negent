@@ -1,11 +1,12 @@
 export const MAX_CONTENT_LENGTH = 2000;
 export const MAX_ARTICLE_TEXT_LENGTH = 8000;
+export const MAX_ARTICLE_HTML_BYTES = 2_000_000;
 export const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const GEMMA_MODEL = 'gemma-4-31b-it';
 export const ARTICLE_TRANSLATION_MODEL = 'gemini-4-hydrogen';
 export const ARTICLE_TRANSLATION_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
-export const BATCH_SELECT_SIZE = 150;
+export const BATCH_SELECT_SIZE = 15;
 
 export const MIN_RELEVANCE_SCORE = 4;
 

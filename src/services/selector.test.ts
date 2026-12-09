@@ -28,6 +28,21 @@ const VALID_SELECTION = JSON.stringify({
 const FENCED_SELECTION = '```json\n' + VALID_SELECTION + '\n```';
 
 describe('selectTopArticles', () => {
+  it('ranks valid scored selections and rejects only below-threshold choices', async () => {
+    const scores = (value: number) => ({ readerValue: value, relevance: value, evidence: value, novelty: value, uniqueness: value });
+    fetchMock.mockResolvedValueOnce(OK_RESPONSE(JSON.stringify({ selected: [
+      { id: 1, reason: 'Practical example', scores: scores(4) },
+      { id: 2, reason: 'Strong deeper example', scores: scores(5) },
+      { id: 3, reason: 'Limited relevance', scores: scores(3) },
+      { id: 4, reason: 'Malformed', scores: scores(6) },
+    ] })));
+    const result = await selectTopArticles([1, 2, 3, 4].map((id) => ({
+      id, title: `Story ${id}`, snippet: '', source: 'Example',
+    })), [], 'KEY');
+    expect(result.selected.map(({ id }) => id)).toEqual([2, 1]);
+    expect(result.rejected.map(({ id }) => id)).toEqual([3]);
+  });
+
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
@@ -39,6 +54,32 @@ describe('selectTopArticles', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it('reserves each managed attempt and stops before fetch when the next reservation is refused', async () => {
+    fetchMock.mockResolvedValueOnce(ERR_RESPONSE(503, 'unavailable'));
+    const reserve = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const promise = selectTopArticles([{ id: 1, title: 'Story', snippet: '', source: 'Example' }], [], 'KEY', false, reserve);
+    const rejected = expect(promise).rejects.toThrow('MODEL_QUOTA_UNAVAILABLE');
+    await vi.advanceTimersByTimeAsync(3000);
+    await rejected;
+    expect(reserve).toHaveBeenCalledTimes(2);
+    expect(reserve).toHaveBeenCalledWith(GEMINI_MODEL, expect.any(String));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('records provider limits on a managed 429 without retrying', async () => {
+    const details = [{ retryDelay: '90s' }];
+    fetchMock.mockResolvedValueOnce(Response.json({ error: { message: 'quota', details } }, {
+      status: 429, headers: { 'Retry-After': '120' },
+    }));
+    const recordRateLimit = vi.fn().mockResolvedValue(undefined);
+    const reserve = Object.assign(vi.fn().mockResolvedValue(true), { recordRateLimit });
+    await expect(selectTopArticles(
+      [{ id: 1, title: 'Story', snippet: '', source: 'Example' }], [], 'KEY', false, reserve,
+    )).rejects.toMatchObject({ status: 429 });
+    expect(recordRateLimit).toHaveBeenCalledExactlyOnceWith(GEMINI_MODEL, '120', details);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('returns selected articles with ids and reasons', async () => {
@@ -105,6 +146,10 @@ describe('selectTopArticles', () => {
     expect(body.systemInstruction).toBeDefined();
     expect(body.systemInstruction.parts[0].text).toContain('AI engineer');
     expect(body.systemInstruction.parts[0].text).toContain('HarnessTax');
+    expect(body.systemInstruction.parts[0].text).toContain('System design and architecture');
+    expect(body.systemInstruction.parts[0].text).toContain('Small practical tips');
+    expect(body.systemInstruction.parts[0].text).toContain('DeepSeek');
+    expect(body.systemInstruction.parts[0].text).toContain('benchmarks are helpful and optional');
     // Article data stays in user content, not system instruction
     expect(body.systemInstruction.parts[0].text).not.toContain(candidates[0].title);
   });
@@ -117,6 +162,19 @@ describe('selectTopArticles', () => {
     const body = JSON.parse(init.body);
     expect(body.contents[0].parts[0].text).toContain('Already delivered');
     expect(body.contents[0].parts[0].text).toContain('GTA 6 trailer revealed');
+  });
+
+  it('passes the inspection question to body review and ignores empty decisions', async () => {
+    fetchMock.mockResolvedValueOnce(OK_RESPONSE(JSON.stringify({
+      selected: [{ id: 1, reason: '   ' }], rejected: [{ id: 1, reason: 'No reproduction steps' }],
+    })));
+    const result = await selectTopArticles([
+      { id: 1, title: 'Release notes', snippet: 'Version details', source: 'Example', inspectionQuestion: 'Are there reproduction steps?' },
+    ], [], 'KEY', true);
+    const payload = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(payload.contents[0].parts[0].text).toContain('Are there reproduction steps?');
+    expect(result.selected).toEqual([]);
+    expect(result.rejected).toEqual([{ id: 1, reason: 'No reproduction steps' }]);
   });
 
   it('falls back to gemma model when primary is rate-limited', async () => {

@@ -1,3 +1,5 @@
+import { ModelQuotaUnavailable } from './geminiClient';
+import type { ModelQuotaGuard } from './modelQuota';
 import {
   AUDIO_MODEL,
   AUDIO_VOICE,
@@ -6,7 +8,8 @@ import {
   AUDIO_MAX_CHARS,
   AUDIO_CHUNK_CHARS,
 } from '../utils/constants';
-import { base64ToBytes, concatBytes, pcmToWav } from '../utils/audio';
+import { base64ToBytes, concatBytes } from '../utils/audio';
+import { encodeNarrationMp3 } from '../utils/mp3';
 
 // Gemini 4 Live is a Live API model — reachable only over a
 // WebSocket (BidiGenerateContent), NOT the generateContent REST endpoint the rest of
@@ -35,6 +38,7 @@ const WS_URL =
 const CONNECT_TIMEOUT_MS = 10000;
 const GENERATION_TIMEOUT_MS = 30000;
 const MAX_SESSION_MS = 75_000;
+const MAX_PCM_BYTES = AUDIO_SAMPLE_RATE * 2 * 90;
 
 // Persian, informal reading + delivery guidance and pronunciation guidance so the TTS
 // says abbreviations and English tech terms correctly instead of spelling them out or
@@ -56,14 +60,13 @@ const SYSTEM_INSTRUCTION = `این متن خبری رو با صدای یک گو�
 - اعداد و نسخه‌ها رو طبیعی و واضح و به انگلیسی بخون.`;
 
 /**
- * Generate a spoken-Persian WAV reading of `text`, or null on any failure.
- * `title` is embedded as WAV metadata (artist = negent, title = article title).
+ * Generate a spoken-Persian MP3 reading of `text`, or null if no audio is available.
  * Callers treat audio as best-effort — a null here must not block text delivery.
  */
 export async function generateAudio(
   text: string,
-  title: string,
-  apiKey: string
+  apiKey: string,
+  reserve?: ModelQuotaGuard,
 ): Promise<Uint8Array | null> {
   const trimmed = trimToSentence(text.trim(), AUDIO_MAX_CHARS);
   if (!trimmed) return null;
@@ -75,16 +78,16 @@ export async function generateAudio(
 
   for (let i = 0; i < chunks.length; i++) {
     console.log(`tts: starting chunk ${i + 1}/${chunks.length} (${chunks[i].length} chars)`);
-    let pcm = await synthesizeChunk(chunks[i], apiKey);
+    let pcm = await synthesizeChunk(chunks[i], apiKey, reserve);
     if (!pcm) {
       // The Live API occasionally stalls a single turn (generation timeout) even though the
       // surrounding chunks stream fine. A dropped middle chunk leaves an audible gap, so give
       // it one more try on a fresh session before accepting the hole.
       console.warn(`tts: chunk ${i + 1}/${chunks.length} produced no audio, retrying once`);
-      pcm = await synthesizeChunk(chunks[i], apiKey);
+      pcm = await synthesizeChunk(chunks[i], apiKey, reserve);
     }
     if (pcm) {
-      pcmParts.push(pcm);
+      pcmParts.push(encodeNarrationMp3(pcm));
       console.log(`tts: chunk ${i + 1}/${chunks.length} ok (${pcm.length} PCM bytes)`);
     } else {
       console.warn(`tts: chunk ${i + 1}/${chunks.length} produced no audio after retry`);
@@ -95,10 +98,7 @@ export async function generateAudio(
   }
 
   if (!pcmParts.length) return null;
-  return pcmToWav(concatBytes(pcmParts), AUDIO_SAMPLE_RATE, 1, {
-    artist: 'negent',
-    title,
-  });
+  return concatBytes(pcmParts);
 }
 
 /**
@@ -145,7 +145,14 @@ export function chunkText(text: string, maxChars: number): string[] {
       const sentences = para.match(/[^.!?؟۔]+[.!?؟۔]+|\S[^.!?؟۔]*$/g) || [para];
       for (const s of sentences) {
         if (current.length + s.length > maxChars) flush();
-        current += s;
+        let phrase = s.trimStart();
+        while (phrase.length > maxChars) {
+          const space = phrase.lastIndexOf(' ', maxChars);
+          const end = space > 0 ? space : maxChars;
+          chunks.push(phrase.slice(0, end));
+          phrase = phrase.slice(end).trimStart();
+        }
+        if (phrase) current += (current ? ' ' : '') + phrase;
       }
       flush();
       continue;
@@ -158,13 +165,21 @@ export function chunkText(text: string, maxChars: number): string[] {
 }
 
 /** Run one WebSocket session and return the concatenated PCM for `text`, or null. */
-export async function synthesizeChunk(text: string, apiKey: string): Promise<Uint8Array | null> {
+export async function synthesizeChunk(text: string, apiKey: string, reserve?: ModelQuotaGuard): Promise<Uint8Array | null> {
+  const narration = prepareNarrationText(text);
+  if (reserve && !await reserve(AUDIO_MODEL, JSON.stringify({ systemInstruction: SYSTEM_INSTRUCTION, narration }))) {
+    throw new ModelQuotaUnavailable();
+  }
   let ws: WebSocket;
   try {
     console.log(`tts: connecting to Live API...`);
     const resp = await fetch(`${WS_URL}?key=${apiKey}`, {
       headers: { Upgrade: 'websocket' },
     });
+    if (reserve && resp.status === 429) {
+      await reserve.recordRateLimit?.(AUDIO_MODEL, resp.headers?.get('Retry-After') ?? null, undefined);
+      throw new ModelQuotaUnavailable();
+    }
     const socket = resp.webSocket;
     if (!socket) {
       console.error(`tts: no webSocket in response (status ${resp.status})`);
@@ -174,12 +189,13 @@ export async function synthesizeChunk(text: string, apiKey: string): Promise<Uin
     ws = socket;
     console.log(`tts: WebSocket connected`);
   } catch (err) {
+    if (err instanceof ModelQuotaUnavailable) throw err;
     console.error('tts: connect failed:', err instanceof Error ? err.message : err);
     return null;
   }
 
   try {
-    return await runSession(ws, prepareNarrationText(text));
+    return await runSession(ws, narration);
   } catch (err) {
     console.error('tts: session failed:', err instanceof Error ? err.message : err);
     try {
@@ -198,6 +214,7 @@ export function prepareNarrationText(text: string): string {
 function runSession(ws: WebSocket, text: string): Promise<Uint8Array | null> {
   return new Promise((resolve, reject) => {
     const pcmChunks: Uint8Array[] = [];
+    let pcmBytes = 0;
     let setupDone = false;
     let settled = false;
 
@@ -272,7 +289,13 @@ function runSession(ws: WebSocket, text: string): Promise<Uint8Array | null> {
         for (const p of parts) {
           const data = p?.inlineData?.data;
           if (data) {
-            pcmChunks.push(base64ToBytes(data));
+            if (typeof data !== 'string' || (data.length * 3 / 4) + pcmBytes > MAX_PCM_BYTES) {
+              fail(new Error('Live audio exceeded the PCM budget'));
+              return;
+            }
+            const pcm = base64ToBytes(data);
+            pcmChunks.push(pcm);
+            pcmBytes += pcm.length;
             resetAudioTimeout();
           }
         }

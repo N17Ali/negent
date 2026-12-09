@@ -1,15 +1,23 @@
 import type { Env } from '../types';
 import { sendAudio } from '../services/telegram';
 import { generateAudio } from '../services/tts';
+import { createModelQuotaGuard } from '../services/modelQuota';
+import { isModelQuotaDeferral } from '../services/geminiClient';
 import { deliverRichTranslation } from '../services/richTranslation';
-import type { RichPart } from '../services/richArticle';
+import { withReadingBrief, type RichPart } from '../services/richArticle';
 import { registerCron } from '../utils/cronRegistry';
 import { MAX_MESSAGES_PER_HOUR, SEND_AUDIO } from '../utils/constants';
-import { isWithinDeliveryHours } from '../utils/time';
+import { editorialDay, isWithinDeliveryHours } from '../utils/time';
+import { publicationHostFilter, publicationHostParameter } from '../services/publicationPolicy';
+import { dailyFeatureAvailable } from '../services/editorialDelivery';
 
 export async function deliverCron(env: Env, force = false): Promise<boolean> {
+  if (env.NEGENT_SHADOW_MODE === 'true') return false;
   if (!force && !isWithinDeliveryHours()) return false;
   const db = env.DB;
+  const hosts = publicationHostParameter(env.AGENTIC_PUBLICATION_HOSTS);
+  const editorial = env.EDITORIAL_V2 === 'true';
+  const day = editorialDay();
 
   // Reconcile confirmed messages even if the previous invocation stopped before the article log.
   await db.batch([
@@ -28,29 +36,35 @@ export async function deliverCron(env: Env, force = false): Promise<boolean> {
             AND d.status IN ('complete', 'blocked', 'rejected', 'unknown')
         ))`),
   ]);
-  const available = `s.is_active = 1 AND (d.status IS NULL OR
+  const available = (url: string) => `s.is_active = 1 AND (d.status IS NULL OR
     (d.status = 'pending' AND (d.retry_at IS NULL OR d.retry_at <= datetime('now'))) OR
     (d.status = 'sending' AND d.lease_at < datetime('now', '-5 minutes')))
     AND (? OR d.next_part > 0 OR (SELECT COUNT(*) FROM delivery_log log WHERE log.chat_id = s.chat_id AND log.success = 1
-      AND log.sent_at > datetime('now', '-1 hour')) < ${MAX_MESSAGES_PER_HOUR})`;
+      AND log.sent_at > datetime('now', '-1 hour')) < ${MAX_MESSAGES_PER_HOUR})
+    ${editorial ? `AND ${dailyFeatureAvailable('s.chat_id', url, 'd.next_part')}` : ''}`;
   const article = await db.prepare(
-    `SELECT a.id, a.title, a.full_fa, a.summary_fa, t.url, t.parts FROM articles a
+    `SELECT a.id, a.title, a.full_fa, a.summary_fa, t.url, t.parts
+       ${editorial ? ', e.reason AS reading_reason' : ''}
+     FROM articles a
      JOIN rich_article_links l ON l.article_id = a.id JOIN rich_article_translations t ON t.url = l.url
-     WHERE a.delivered = 0 AND t.parts IS NOT NULL AND EXISTS (
+     ${editorial ? "JOIN editorial_decisions e ON e.article_id = a.id AND e.route = 'feature' JOIN sources src ON src.id = a.source_id AND src.active = 1" : ''}
+     WHERE a.delivered = 0 AND t.parts IS NOT NULL AND ${publicationHostFilter('t.url')} AND EXISTS (
        SELECT 1 FROM subscribers s LEFT JOIN rich_article_deliveries d
-       ON d.url = t.url AND d.chat_id = s.chat_id AND d.request_id = 0 WHERE ${available}
-     ) ORDER BY a.fetched_at, a.id LIMIT 1`
-  ).bind(Number(force)).first<{
-    id: number; title: string; url: string; parts: string; full_fa: string | null; summary_fa: string | null;
+       ON d.url = t.url AND d.chat_id = s.chat_id AND d.request_id = 0 WHERE ${available('t.url')}
+     ) ORDER BY ${editorial ? 'e.rank DESC, a.fetched_at DESC, ' : 'a.fetched_at, '}a.id LIMIT 1`
+  ).bind(hosts, Number(force), ...(editorial ? [day] : [])).first<{
+    id: number; title: string; url: string; parts: string; full_fa: string | null; summary_fa: string | null; reading_reason?: string;
   }>();
   if (!article) return false;
 
   const { results: recipients } = await db.prepare(
     `SELECT s.chat_id FROM subscribers s LEFT JOIN rich_article_deliveries d
-       ON d.url = ? AND d.chat_id = s.chat_id AND d.request_id = 0 WHERE ${available}
+       ON d.url = ?1 AND d.chat_id = s.chat_id AND d.request_id = 0 WHERE ${available('?1')}
        ORDER BY s.chat_id LIMIT 8`
-  ).bind(article.url, Number(force)).all<{ chat_id: number }>();
-  const parts = JSON.parse(article.parts) as RichPart[];
+  ).bind(article.url, Number(force), ...(editorial ? [day] : [])).all<{ chat_id: number }>();
+  const storedParts = JSON.parse(article.parts) as RichPart[];
+  const parts = editorial || env.AGENTIC_READING_BRIEF === 'true'
+    ? withReadingBrief(storedParts, article.summary_fa || article.reading_reason || null) : storedParts;
   const confirmed: { chatId: number; messageId: number }[] = [];
   const deadline = Date.now() + 65_000;
   for (const { chat_id: chatId } of recipients) {
@@ -73,16 +87,19 @@ export async function deliverCron(env: Env, force = false): Promise<boolean> {
   const narration = article.full_fa || article.summary_fa;
   if (confirmed.length && SEND_AUDIO && narration) {
     try {
-      const wav = await generateAudio(narration, article.title, env.GEMINI_API_KEY);
-      if (wav) for (const { chatId, messageId } of confirmed) {
+      const reserve = createModelQuotaGuard(db, env.GEMINI_LIVE_QUOTAS);
+      const mp3 = await generateAudio(narration, env.GEMINI_API_KEY, reserve);
+      if (mp3) for (const { chatId, messageId } of confirmed) {
         try {
-          await sendAudio(chatId, wav, article.title, env.BOT_TOKEN, messageId);
+          await sendAudio(chatId, mp3, article.title, env.BOT_TOKEN, messageId);
         } catch {
           console.warn('deliver: audio reply failed', { articleId: article.id, chatId });
         }
       }
     } catch (error) {
-      console.error('deliver: audio failed', error instanceof Error ? error.message : 'unknown error');
+      if (!isModelQuotaDeferral(error)) {
+        console.error('deliver: audio failed', error instanceof Error ? error.message : 'unknown error');
+      }
     }
   }
   return confirmed.length > 0;
