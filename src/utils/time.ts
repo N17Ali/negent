@@ -1,5 +1,11 @@
 import { DELIVERY_START_HOUR, DELIVERY_END_HOUR, TIMEZONE } from './constants';
 
+const tehranDay = new Intl.DateTimeFormat('sv-SE', { timeZone: TIMEZONE });
+
+export function editorialDay(now = new Date()): string {
+  return tehranDay.format(now);
+}
+
 /**
  * True when the current wall-clock hour in TIMEZONE (Asia/Tehran) is inside the
  * DELIVERY_START_HOUR–DELIVERY_END_HOUR window. Shared by the select cron (only select

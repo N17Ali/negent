@@ -1,3 +1,50 @@
+CREATE TABLE IF NOT EXISTS telegram_webhook_updates (
+  update_id INTEGER PRIMARY KEY,
+  lease TEXT NOT NULL,
+  touched_at TEXT NOT NULL DEFAULT (datetime('now')),
+  done INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_updates_age ON telegram_webhook_updates(touched_at);
+
+CREATE TABLE IF NOT EXISTS editorial_inspection_retry (
+  article_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
+  retry_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS editorial_news_fanout (
+  event_key TEXT PRIMARY KEY NOT NULL REFERENCES editorial_news(event_key) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS editorial_news_cooldown (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  retry_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bulletin_audio_dispatches (
+  edition_day TEXT NOT NULL REFERENCES bulletin_editions(edition_day) ON DELETE CASCADE,
+  chat_id INTEGER NOT NULL,
+  part INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('sending', 'sent')),
+  PRIMARY KEY (edition_day, chat_id, part)
+);
+
+CREATE TABLE IF NOT EXISTS model_call_reservations (
+  id TEXT PRIMARY KEY NOT NULL,
+  pool TEXT NOT NULL,
+  reserved_at INTEGER NOT NULL,
+  quota_day TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_model_call_pool_time ON model_call_reservations(pool, reserved_at);
+CREATE INDEX IF NOT EXISTS idx_model_call_pool_day ON model_call_reservations(pool, quota_day);
+
+CREATE TABLE IF NOT EXISTS model_quota_cooldowns (
+  pool TEXT PRIMARY KEY NOT NULL,
+  blocked_until INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sources (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
   url             TEXT    NOT NULL UNIQUE,
@@ -172,6 +219,26 @@ CREATE TABLE IF NOT EXISTS rich_article_translations (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS rich_translation_metadata (
+  url TEXT NOT NULL REFERENCES rich_article_translations(url) ON DELETE CASCADE,
+  first_unit_id INTEGER NOT NULL,
+  metadata TEXT NOT NULL,
+  PRIMARY KEY (url, first_unit_id)
+);
+
+CREATE TABLE IF NOT EXISTS rich_translation_note_reviews (
+  url TEXT NOT NULL,
+  first_unit_id INTEGER NOT NULL,
+  note_index INTEGER NOT NULL CHECK (note_index BETWEEN 1 AND 3),
+  decision TEXT NOT NULL CHECK (decision IN ('approve', 'reject')),
+  reviewed_by INTEGER NOT NULL,
+  note TEXT NOT NULL,
+  reviewed_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (url, first_unit_id, note_index),
+  FOREIGN KEY (url, first_unit_id)
+    REFERENCES rich_translation_metadata(url, first_unit_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS rich_article_links (
   article_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
   url TEXT NOT NULL REFERENCES rich_article_translations(url) ON DELETE CASCADE
@@ -213,3 +280,47 @@ BEGIN
     ORDER BY completed_at DESC, rowid DESC LIMIT -1 OFFSET 1000
   );
 END;
+
+CREATE TABLE IF NOT EXISTS editorial_decisions (
+  article_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
+  route TEXT NOT NULL CHECK (route IN ('urgent_news', 'bulletin_news', 'feature', 'reject')),
+  reason TEXT NOT NULL,
+  evidence TEXT,
+  rank INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS editorial_news (
+  event_key TEXT PRIMARY KEY NOT NULL,
+  route TEXT NOT NULL CHECK (route IN ('urgent_news', 'bulletin_news')),
+  title TEXT NOT NULL,
+  url TEXT NOT NULL,
+  excerpt TEXT NOT NULL,
+  published_at TEXT,
+  discovered_at TEXT NOT NULL,
+  summary_fa TEXT,
+  ready_at TEXT,
+  translation_lease TEXT,
+  translation_retry_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_editorial_news_ready ON editorial_news(ready_at);
+
+CREATE TABLE IF NOT EXISTS editorial_news_deliveries (
+  event_key TEXT NOT NULL REFERENCES editorial_news(event_key) ON DELETE CASCADE,
+  chat_id INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('sending', 'sent', 'pending', 'unknown', 'blocked', 'rejected')),
+  claim TEXT,
+  retry_at TEXT,
+  sent_at TEXT,
+  PRIMARY KEY (event_key, chat_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_news_deliveries_pending ON editorial_news_deliveries(state, retry_at);
+CREATE INDEX IF NOT EXISTS idx_news_deliveries_chat ON editorial_news_deliveries(chat_id, state, retry_at);
+
+CREATE TABLE IF NOT EXISTS editorial_daily_slots (
+  edition_day TEXT NOT NULL,
+  chat_id INTEGER NOT NULL,
+  article_url TEXT NOT NULL,
+  PRIMARY KEY (edition_day, chat_id, article_url)
+);

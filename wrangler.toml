@@ -3,6 +3,11 @@ main = "src/index.ts"
 compatibility_date = "2024-09-23"
 compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
 
+[vars]
+GEMINI_ARTICLE_LINK_QUOTAS = '{"gemma-4-31b-it":{"verifiedFree":true,"pool":"gemma-4","rpm":30,"inputTpm":16000,"rpd":14400},"gemini-3.5-flash-lite":{"verifiedFree":true,"pool":"gemini-3.5-flash-lite","rpm":15,"inputTpm":250000,"rpd":500},"gemini-4-hydrogen":{"verifiedFree":true,"pool":"gemini-4-hydrogen","rpm":5,"inputTpm":250000,"rpd":20}}'
+AGENTIC_CONTEXT_AUTO_APPROVE = "true"
+EDITORIAL_V2 = "true"
+
 [triggers]
 # Tehran is UTC+3:30. The select cron runs hourly on UTC minute :30, which lands on
 # clean Tehran wall-clock hours. Every UTC hour 05:30–16:30 maps to 09:00–20:00 Tehran,

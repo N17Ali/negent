@@ -1,14 +1,38 @@
 import { decodeEntities } from './rss';
-import { MAX_ARTICLE_TEXT_LENGTH } from '../utils/constants';
+import { MAX_ARTICLE_HTML_BYTES, MAX_ARTICLE_TEXT_LENGTH } from '../utils/constants';
+import { readResponseText } from '../utils/responseText';
 
 const FETCH_TIMEOUT_MS = 8000;
+
+export async function recentlyDeniedArticle(db: D1Database, url: string): Promise<boolean> {
+  return Boolean(await db.prepare(`
+    SELECT 1 FROM article_audit
+    WHERE url = ? AND stage = 'publisher_access_denied' AND observed_at >= datetime('now', '-24 hours')
+    LIMIT 1
+  `).bind(url).first());
+}
+
+export async function recordArticleDenial(db: D1Database, url: string): Promise<void> {
+  await db.prepare(`
+    INSERT INTO article_audit (url, title, stage)
+    SELECT ?1, COALESCE((SELECT title FROM articles WHERE url = ?1 LIMIT 1), ?1), 'publisher_access_denied'
+    WHERE NOT EXISTS (
+      SELECT 1 FROM article_audit
+      WHERE url = ?1 AND stage = 'publisher_access_denied' AND observed_at >= datetime('now', '-24 hours')
+    )
+  `).bind(url).run();
+}
+
+export function publisherAccessBlocked(html: string): boolean {
+  return /"isAccessibleForFree"\s*:\s*(?:false|"false")|Behind the paywall we will discuss|<(?:section|div)\b[^>]*class=["'][^"']*(?:paywall-container|paywall-content|paywall-gate|subscriber-only-content)/i.test(html);
+}
 
 const RAW_BLOCKS = /<!--[^]*?(?:-->|$)|<(script|style|noscript|template|svg|iframe)\b[^>]*>[^]*?<\/\1\s*>/gi;
 const ARTICLE_RAW_BLOCKS = /<!--[^]*?(?:-->|$)|<(script|style|noscript|template)\b[^>]*>[^]*?<\/\1\s*>/gi;
 const BLOCK_BREAKS = /<\/(p|div|li|h[1-6]|section|article|header|figcaption|blockquote|tr)\s*>/gi;
 const NOISE_TAG = /^(nav|aside|footer|form|address|time|button|dialog|input|img|audio|video)$/;
 const NOISE_ROLE = /^(navigation|banner|contentinfo|complementary|search|dialog|menu|toolbar)$/i;
-const NOISE_CLASS = /(?:^|\s)(?:byline|author(?:-info|-bio|-links)?|breadcrumbs?|share(?:-buttons|-links)?|social(?:-links|-share)?|newsletter(?:-box|-signup|-form)?|related(?:-articles|-posts|-content)?|recommended|recommendations|cookies?(?:-banner|-notice)?|consent(?:-banner)?|sidebar|comments?(?:-section|-list)?|advertisement|ads?|promo|sponsor|paywall|pagination|site-header|site-footer|prevnext|post-tags|article-tags|sr-only|author-sign-off|article-end-engagement|button-wrapper|mobile-date-eyebrow|entryFooter)(?=\s|$)/i;
+const NOISE_CLASS = /(?:^|\s)(?:byline|author(?:-info|-bio|-links)?|breadcrumbs?|share(?:-buttons|-links)?|social(?:-links|-share)?|newsletter(?:-box|-signup|-form)?|related(?:-articles|-posts|-content)?|recommended|recommendations?|recommendation-card|cookies?(?:-banner|-notice)?|consent(?:-banner)?|sidebar|comments?(?:-section|-list)?|advertisement(?:-label)?|ads?|promo|sponsor|paywall|pagination|site-header|site-footer|prevnext|post-tags|article-tags|sr-only|author-sign-off|article-end-engagement|button-wrapper|mobile-date-eyebrow|entryFooter)(?=\s|$)/i;
 const BODY_CLASS = /(?:^|\s)(?:entry-content|post-content|article-body|article-content|article_body_content|blog-entry-body|post__content|dt-post-body|article-prose|article-container__content|c-content|e-content)(?=\s|$)/i;
 const SITE_BODY_CLASS: Record<string, RegExp> = {
   'nextjs.org': /(?:^|\s)max-w-\(--article-max-width\)(?=\s|$)/,
@@ -154,13 +178,19 @@ export function extractArticleContent(html: string, sourceUrl?: string, preserve
   const page = firstElement(cleaned, 'body')?.inner ?? cleaned;
   const main = firstElement(page, 'main')?.inner;
   const article = firstElement(main ?? page, 'article')?.inner;
+  const bauerHeadline = sourceUrl && host === 'bauer.codes' && /^\/post\/\d{4}\/\d{2}\/[^/]+\/?$/.test(new URL(sourceUrl).pathname)
+    ? firstElement(page, 'h1') : null;
+  const bauerBody = bauerHeadline && page.slice(bauerHeadline.end).split(
+    /<p\b[^>]*>\s*<strong>\s*Related tags:\s*<\/strong>|<i\b[^>]*>\s*email comments to\b|<h2\b[^>]*>\s*<a\b[^>]*\b(?:id|name)=["']nav-menu["']/i,
+    1
+  )[0];
   const blog = host === 'huggingface.co' ? huggingFaceBlogBody(page) : null;
   const scope = blog ?? article ?? main ?? page;
   const openAiBody = host === 'openai.com' ? firstElement(scope, 'div',
     (raw) => attributes(raw).get('class') === 'contents',
     (inner) => inner.includes('--prose-body-margin-bottom'))?.inner : undefined;
   const arsBody = host === 'arstechnica.com' && article ? arsArticleBody(article) : undefined;
-  const explicitBody = openAiBody ?? arsBody ?? firstElement(scope, /^(div|section)$/, (raw) => {
+  const explicitBody = openAiBody ?? arsBody ?? (bauerBody || undefined) ?? firstElement(scope, /^(div|section)$/, (raw) => {
     const attrs = attributes(raw);
     const classes = attrs.get('class') ?? '';
     return /(?:^|\s)articleBody(?=\s|$)/i.test(attrs.get('itemprop') ?? '')
@@ -257,17 +287,25 @@ function vergeArticleBody(region: string): string {
  * (network error, timeout, non-OK, non-HTML response). Callers fall back to the
  * RSS teaser when this returns null.
  */
-export async function fetchArticleText(url: string): Promise<string | null> {
+export async function fetchArticleText(url: string, db?: D1Database): Promise<string | null> {
   try {
+    if (db && await recentlyDeniedArticle(db, url)) return null;
     const resp = await fetch(url, {
       headers: { 'User-Agent': 'negent/1.0 (article reader)' },
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
-    if (!resp.ok) return null;
     const contentType = resp.headers.get('content-type') || '';
-    if (!contentType.includes('text/html')) return null;
+    if (!resp.ok || !contentType.includes('text/html')) {
+      await resp.body?.cancel();
+      if (db && (resp.status === 401 || resp.status === 403)) await recordArticleDenial(db, url);
+      return null;
+    }
 
-    const html = await resp.text();
+    const html = await readResponseText(resp, MAX_ARTICLE_HTML_BYTES);
+    if (publisherAccessBlocked(html)) {
+      if (db) await recordArticleDenial(db, url);
+      return null;
+    }
     const article = extractArticleContent(html, url);
     const text = article ? articleHtmlToText(article.body) : '';
     return text.length ? text : null;

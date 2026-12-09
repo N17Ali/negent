@@ -1,6 +1,5 @@
 import { readResponseText } from '../utils/responseText';
-
-const MAX_PAGE_BYTES = 2_000_000;
+import { MAX_ARTICLE_HTML_BYTES } from '../utils/constants';
 
 export async function serveTranslation(id: string, db: D1Database, head = false): Promise<Response> {
   const translation = await db.prepare(
@@ -36,12 +35,17 @@ export function translationUrl(input: string): URL {
   return url;
 }
 
-class TranslationSourceDenied extends Error { }
+export class TranslationSourceDenied extends Error {
+  constructor(message: string, readonly status?: number) {
+    super(message);
+  }
+}
 
-export async function fetchTranslationPage(input: string): Promise<{ html: string; url: string }> {
+export async function fetchTranslationPage(input: string, allowed?: (url: URL) => boolean): Promise<{ html: string; url: string }> {
   let url = translationUrl(input);
   const signal = AbortSignal.timeout(10_000);
   for (let redirects = 0; redirects < 4; redirects++) {
+    if (allowed && !allowed(url)) throw new TranslationSourceDenied('Publisher denied by the full translation release policy');
     const response = await fetch(url.href, { redirect: 'manual', signal, headers: { Accept: 'text/html' } });
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get('location');
@@ -53,11 +57,11 @@ export async function fetchTranslationPage(input: string): Promise<{ html: strin
     if (!response.ok || !response.headers.get('content-type')?.includes('text/html') || !response.body) {
       await response.body?.cancel();
       if (response.status === 401 || response.status === 403) {
-        throw new TranslationSourceDenied(`Publisher denied article access (HTTP ${response.status})`);
+        throw new TranslationSourceDenied(`Publisher denied article access (HTTP ${response.status})`, response.status);
       }
       throw new Error(`Article page returned HTTP ${response.status} or no HTML`);
     }
-    return { html: await readResponseText(response, MAX_PAGE_BYTES), url: url.href };
+    return { html: await readResponseText(response, MAX_ARTICLE_HTML_BYTES), url: url.href };
   }
   throw new Error('Article page could not be retrieved');
 }

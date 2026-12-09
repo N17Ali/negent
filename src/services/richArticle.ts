@@ -6,11 +6,22 @@ type Node = string | Element;
 export interface TextUnit {
   id: number;
   text: string;
+  glossary?: GlossaryUnit;
 }
 
 export interface ArticleTemplate {
   blocks: string[];
   units: TextUnit[];
+  references?: ArticleReference[];
+  extractionVerified?: boolean;
+  correctionUsed?: boolean;
+  qualityReviewed?: boolean;
+  contextAttempted?: boolean;
+}
+
+export interface ArticleReference {
+  url: string;
+  title: string;
 }
 
 export interface RichPart {
@@ -25,6 +36,20 @@ const LIMIT = 28_000;
 const SLOT = /\u0000(\d+)\u0000/g;
 const TERMS = /\b(?:agent harness|prompt caching|structured outputs?|fine.tuning|pretraining loss|hard.coded defaults?|cost per solved task|KV cache|checkpoints?|benchmark(?:s|ing)?|evals?|latency|throughput|rerank(?:ing|er)?|embeddings?|inference|Rust|Python|TypeScript|JavaScript|[A-Z]{2,}[A-Z0-9-]*)\b/g;
 const NUMBER = /[+-]?\d+(?:[.,]\d+)*(?:[eE][+-]?\d+)?%?/g;
+const GLOSSARY_TERMS = 'multi-agent system|fine[- ]tuning|training data|tool calling|hallucination';
+const GLOSSARY = new RegExp(`\\b(?:${GLOSSARY_TERMS})\\b`, 'i');
+const URL_PATTERN = 'https?://[^\\s]+';
+const LITERALS_PATTERN = `(?:${TERMS.source})|(?:${NUMBER.source})|\\b[Ss]warms?\\b|\\b[A-Za-z][\\w-]*[_][\\w-]+\\b`;
+const PROTECTED = new RegExp(`${URL_PATTERN}|${LITERALS_PATTERN}`, 'g');
+// Keep the existing acronyms case-sensitive while matching approved terms in any case.
+const CASED_GLOSSARY = GLOSSARY_TERMS.replace(/[a-z]/g, (letter) => `[${letter}${letter.toUpperCase()}]`);
+const PROTECTED_WITH_GLOSSARY = new RegExp(`${URL_PATTERN}|(\\b(?:${CASED_GLOSSARY})\\b)|${LITERALS_PATTERN}`, 'g');
+
+interface GlossaryUnit {
+  text: string;
+  literals: string[];
+  terms: { marker: string; source: string; form: string }[];
+}
 
 function escapeRich(value: string) {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/\u0000/g, '');
@@ -119,6 +144,16 @@ export function extractRichArticle(html: string, url: string, fallbackTitle = ''
   const article = extractArticleContent(html, url, true);
   if (!article) throw new Error('Article body could not be identified');
   const units: TextUnit[] = [];
+  const references = new Map<string, ArticleReference>();
+  const introduced = new Set<string>();
+  const appendUnit = (text: string) => {
+    const unit: TextUnit = { id: units.length, text };
+    if (GLOSSARY.test(text)) {
+      const glossary = protectWithGlossary(text, introduced);
+      if (glossary.terms.length) unit.glossary = glossary;
+    }
+    units.push(unit);
+  };
   const slot = (value: string): string => {
     const text = value.replace(/[\u0000]/g, '').replace(/\s+/g, ' ');
     let trimmed = text.trim();
@@ -128,12 +163,12 @@ export function extractRichArticle(html: string, url: string, fallbackTitle = ''
       let cut = trimmed.lastIndexOf(' ', 3_600);
       if (cut < 1_800) cut = 3_600;
       rendered += `\u0000${units.length}\u0000`;
-      units.push({ id: units.length, text: trimmed.slice(0, cut) });
+      appendUnit(trimmed.slice(0, cut));
       if (trimmed[cut] === ' ') rendered += ' ';
       trimmed = trimmed.slice(cut).trimStart();
     }
     rendered += `\u0000${units.length}\u0000`;
-    units.push({ id: units.length, text: trimmed });
+    appendUnit(trimmed);
     return rendered + (text.endsWith(' ') ? ' ' : '');
   };
   const renderMedia = (node: Element, caption = ''): string => {
@@ -184,7 +219,13 @@ export function extractRichArticle(html: string, url: string, fallbackTitle = ''
     }
     if (tag === 'br' || tag === 'hr') return `<${tag}>`;
     if (tag === 'a') {
-      const href = publicUrl(attrs.get('href'), url);
+      const sourceHref = attrs.get('href');
+      const href = publicUrl(sourceHref, url);
+      const title = content(node).replace(/\s+/g, ' ').trim().slice(0, 160);
+      if (href?.startsWith('https://') && href.length <= 300 && !sourceHref?.trim().startsWith('#')
+        && title && references.size < 40 && !references.has(href)) {
+        references.set(href, { url: href, title });
+      }
       const label = children.map(render).join('');
       return href ? `<a href="${escapeRich(href)}">${label}</a>` : label;
     }
@@ -239,14 +280,13 @@ export function extractRichArticle(html: string, url: string, fallbackTitle = ''
   blocks.push(`<h1>${slot(title)}</h1>`);
   collect(parseFragment(article.body).children);
   if (blocks.length < 2) throw new Error('Article body is empty');
-  return { blocks, units };
+  return { blocks, units, ...(references.size ? { references: [...references.values()] } : {}) };
 }
 
 export function protectedText(text: string): { text: string; literals: string[] } {
   const literals: string[] = [];
-  const pattern = new RegExp(`(?:${TERMS.source})|(?:${NUMBER.source})|https?://[^\\s]+|\\b[A-Za-z][\\w-]*[_][\\w-]+\\b`, 'g');
   return {
-    text: text.replace(pattern, (match) => {
+    text: text.replace(PROTECTED, (match) => {
       const marker = `[[KEEP_${literals.length}]]`;
       literals.push(match);
       return marker;
@@ -255,11 +295,72 @@ export function protectedText(text: string): { text: string; literals: string[] 
   };
 }
 
+function protectWithGlossary(text: string, introduced: Set<string>): GlossaryUnit {
+  const literals: string[] = [];
+  const terms: GlossaryUnit['terms'] = [];
+  const masked = text.replace(PROTECTED_WITH_GLOSSARY, (match, glossaryTerm: string | undefined) => {
+    const marker = `[[KEEP_${literals.length}]]`;
+    let form = match;
+    if (glossaryTerm) {
+      const term = glossaryTerm.toLowerCase().replace(/^fine tuning$/, 'fine-tuning');
+      const first = !introduced.has(term);
+      introduced.add(term);
+      switch (term) {
+        case 'multi-agent system': form = first ? `سیستم چندعاملی (${match})` : 'سیستم چندعاملی'; break;
+        case 'fine-tuning': form = first ? `${match} (تنظیم دقیق مدل)` : match; break;
+        case 'training data': form = 'داده‌های آموزشی'; break;
+        case 'tool calling': form = first ? `${match} (فراخوانی ابزار)` : match; break;
+        case 'hallucination': form = first ? `توهم مدل (${match})` : 'توهم مدل'; break;
+      }
+      terms.push({ marker, source: match, form });
+    }
+    literals.push(form);
+    return marker;
+  });
+  return { text: masked, literals, terms };
+}
+
 export function restoreTranslation(text: string, literals: string[]): string {
   const matches = text.match(/\[\[KEEP_\d+\]\]/g) ?? [];
   if (matches.length !== literals.length || matches.some((m, i) => m !== `[[KEEP_${i}]]`)
     || /\[\[(?!KEEP_\d+\]\])/.test(text)) throw new Error('Translation lost or reordered a protected value');
   return text.replace(/\[\[KEEP_(\d+)\]\]/g, (_, i: string) => literals[Number(i)]);
+}
+
+const STANDALONE_PROSE = /^<p>\u0000(\d+)\u0000<\/p>$/;
+const CHROME_LABEL = /^(?:advertisement|advertising|sponsored content|share this article|subscribe to our newsletter|تبلیغ|تبلیغات)[.!؟:]?$/i;
+
+export function removableChromeUnits(template: ArticleTemplate): number[] {
+  return template.blocks.flatMap((block) => {
+    const match = STANDALONE_PROSE.exec(block);
+    const unit = match && template.units[Number(match[1])];
+    return unit && CHROME_LABEL.test(unit.text.trim()) ? [unit.id] : [];
+  });
+}
+
+export function removeChromeUnits(template: ArticleTemplate, excluded: number[]) {
+  const allowed = removableChromeUnits(template);
+  const removed = new Set(excluded.filter((id) => allowed.includes(id)));
+  if (!removed.size) return;
+  const indexed = new Map<number, number>();
+  template.units = template.units.filter(({ id }) => !removed.has(id)).map((unit, id) => {
+    indexed.set(unit.id, id);
+    return { ...unit, id };
+  });
+  template.blocks = template.blocks.filter((block) => {
+    const match = STANDALONE_PROSE.exec(block);
+    return !match || !removed.has(Number(match[1]));
+  }).map((block) => block.replace(SLOT, (_, id: string) => `\u0000${indexed.get(Number(id))}\u0000`));
+}
+
+export function withReadingBrief(parts: RichPart[], summary: string | null): RichPart[] {
+  const text = summary?.trim();
+  if (!parts.length || !text || text.length > 900) return parts;
+  const paragraphs = text.split(/\n+/).map((part) => part.trim()).filter(Boolean).slice(0, 4)
+    .map((part) => `<p>${escapeRich(part)}</p>`).join('');
+  const header = `<h2>چرا ارزش خوندن داره؟</h2>${paragraphs}`;
+  if (header.length + parts[0].html.length > 32_768) return parts;
+  return [{ ...parts[0], html: header + parts[0].html }, ...parts.slice(1)];
 }
 
 export function richParts(template: ArticleTemplate, translations: string[], url: string, source = new URL(url).hostname): RichPart[] {

@@ -1,5 +1,6 @@
 import { GeminiResult } from '../types';
-import { AUDIO_MAX_CHARS } from '../utils/constants';
+import { AUDIO_MAX_CHARS, GEMINI_MODEL } from '../utils/constants';
+import type { ModelQuotaGuard } from './modelQuota';
 import { buildGeminiUrl, buildGeminiBody, callAndParse, withModelFallback, extractJsonObject, type RetryOptions } from './geminiClient';
 
 const MAX_ATTEMPTS = 3;
@@ -16,10 +17,13 @@ export async function summarizeAndTranslate(
   content: string,
   sourceName: string,
   apiKey: string,
-  { summaryOnly = false }: { summaryOnly?: boolean } = {}
+  { summaryOnly = false, reserve, cooldown }: {
+    summaryOnly?: boolean; reserve?: ModelQuotaGuard; cooldown?: ModelQuotaGuard;
+  } = {}
 ): Promise<GeminiResult> {
   const systemInstruction = summaryOnly ? EXCERPT_INSTRUCTION : buildSystemInstruction();
-  return withModelFallback((model) => callModel(model, title, content, sourceName, apiKey, systemInstruction), 'gemini');
+  if (reserve) return callModel(GEMINI_MODEL, title, content, sourceName, apiKey, systemInstruction, reserve);
+  return withModelFallback((model) => callModel(model, title, content, sourceName, apiKey, systemInstruction, cooldown), 'gemini');
 }
 
 async function callModel(
@@ -28,12 +32,18 @@ async function callModel(
   content: string,
   sourceName: string,
   apiKey: string,
-  systemInstruction: string
+  systemInstruction: string,
+  reserve?: ModelQuotaGuard,
 ): Promise<GeminiResult> {
   const prompt = buildPrompt(title, content, sourceName);
   const url = buildGeminiUrl(model);
   const body = buildGeminiBody(prompt, 0.3, 8192, 'application/json', systemInstruction);
   const retry: RetryOptions = { ...RETRY, label: model };
+  if (reserve) {
+    retry.quota = { model, guard: reserve };
+    retry.retryableStatus = new Set([503]);
+    retry.timeoutMs = 45_000;
+  }
 
   return callAndParse(url, apiKey, body, parseResult, 'Gemini', retry);
 }
@@ -42,6 +52,7 @@ const EXCERPT_INSTRUCTION = `Translate the supplied news excerpt into concise, i
 Use the title for context and use only facts present in the input. If the excerpt is empty, use only the headline.
 Preserve concrete facts, names, and numbers. Keep technical terms in English.
 Use short sentences and up to three paragraphs separated by blank lines, under 900 characters in total.
+Begin with a short Persian reading brief explaining what changed and why a reader might open the article. Ground any stated benefit or caveat in the excerpt.
 Categorize into ai, programming, or gaming and assign an importance score from 1 to 5.
 A well-supported analysis with original findings or broadly useful insights can score 4 or 5.
 Return only JSON with the fields summary, category, and relevance_score.`;
@@ -54,6 +65,7 @@ function buildSystemInstruction(): string {
 1. Categorize into exactly ONE: "ai", "programming", or "gaming"
 2. Rate importance 1-5. A well-supported analysis with original findings or broadly useful insights can score 4 or 5, even without a new announcement.
 3. Summarize in 2-4 paragraphs (field "summary")
+   Start with what changed, who can use it, and why it is worth opening. Give a concrete takeaway supported by the input and state a material limitation when available.
 4. Produce a Persian rendering of the article for reading aloud, capped in length (field "full_fa")
 
 ## Length & completeness (important)
