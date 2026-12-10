@@ -1,4 +1,5 @@
-import { generateBulletinScript, type BulletinStory } from '../services/bulletin';
+import { fallbackBulletinScript, generateBulletinScript, type BulletinScript, type BulletinStory } from '../services/bulletin';
+import { BULLETIN_DIALOGUE_AUDIO_PROFILE, chunkBulletinDialogue, synthesizeBulletinDialogue } from '../services/bulletinAudio';
 import type { Env } from '../types';
 import { MIN_RELEVANCE_SCORE } from '../utils/constants';
 import { registerCron } from '../utils/cronRegistry';
@@ -10,13 +11,13 @@ import { sendAudio } from '../services/telegram';
 import { processRichTranslation } from '../services/richTranslation';
 import { summarizePending } from './select';
 import { createEditorialQuotaGuard, createModelCooldownGuard, createModelQuotaGuard } from '../services/modelQuota';
-import { isModelOverloaded, isModelQuotaDeferral } from '../services/geminiClient';
+import { isModelQuotaDeferral } from '../services/geminiClient';
 import { editorialDay } from '../utils/time';
 import { deliverNews } from './editorial';
 
 const JOBS_CRON = '* * * * *';
 const MAX_UPLOAD_BYTES = 1_000_000;
-const BULLETIN_AUDIO_PROFILE = `${AUDIO_MODEL}/${AUDIO_VOICE}/${AUDIO_LANGUAGE_CODE}/12k/330/mp3-v1`;
+const LEGACY_AUDIO_PROFILE = `${AUDIO_MODEL}/${AUDIO_VOICE}/${AUDIO_LANGUAGE_CODE}/12k/330/mp3-v1`;
 
 export function getEditorialBulletinStories(db: D1Database, cutoff: string) {
   return db.prepare(
@@ -51,19 +52,17 @@ export async function prepareBulletin(env: Env, now = new Date()): Promise<void>
   ).bind(day, cutoff, JSON.stringify(stories.map(({ id }) => id))).first<{ claimed_at: string; attempts: number }>();
   if (!claim) return;
 
-  let script: string | null;
+  let script: BulletinScript | null;
   try {
     script = editorial
       ? await generateBulletinScript(stories, env.GEMINI_API_KEY, createEditorialQuotaGuard(env), true)
       : await generateBulletinScript(stories, env.GEMINI_API_KEY, reserve);
   } catch (error) {
     const quotaDeferred = isModelQuotaDeferral(error);
-    if (!editorial && !quotaDeferred && !isModelOverloaded(error)) throw error;
     const fallbackTime = Date.parse(`${day}T05:15:00Z`);
     const claimedAt = Date.parse(claim.claimed_at.replace(' ', 'T') + 'Z');
     if (claim.attempts >= 3 || claimedAt >= fallbackTime) {
-      script = ['سلام! این بولتن صبحگاهی نیجنت است.',
-        ...stories.map(({ summaryFa }) => summaryFa)].join('\n\n');
+      script = fallbackBulletinScript(stories);
       console.warn('bulletin: using stored summaries', { day, attempts: claim.attempts });
     } else {
       if (quotaDeferred) {
@@ -77,7 +76,7 @@ export async function prepareBulletin(env: Env, now = new Date()): Promise<void>
   }
   if (!script) throw new Error('Empty bulletin script');
   await env.DB.prepare('UPDATE bulletin_editions SET script = ? WHERE edition_day = ? AND script IS NULL AND claimed_at = ?')
-    .bind(script, day, claim.claimed_at).run();
+    .bind(JSON.stringify(script), day, claim.claimed_at).run();
 }
 
 async function advanceAudio(env: Env, day: string, deliver: boolean): Promise<void> {
@@ -85,6 +84,9 @@ async function advanceAudio(env: Env, day: string, deliver: boolean): Promise<vo
     .bind(day).first<{ script: string | null }>();
   if (!edition?.script) return;
 
+  const dialogue: BulletinScript | null = edition.script.startsWith('{"model":')
+    ? JSON.parse(edition.script) : null;
+  const profile = dialogue ? BULLETIN_DIALOGUE_AUDIO_PROFILE : LEGACY_AUDIO_PROFILE;
   // Reserve chunk -1 for the audio profile, so an upgrade cannot join together
   // already persisted chunks from different voices. Keep confirmed editions intact.
   await env.DB.batch([
@@ -93,25 +95,28 @@ async function advanceAudio(env: Env, day: string, deliver: boolean): Promise<vo
        AND NOT EXISTS (SELECT 1 FROM bulletin_audio WHERE edition_day = ? AND chunk_index = -1
          AND CAST(pcm AS TEXT) = ?)
        AND NOT EXISTS (SELECT 1 FROM bulletin_deliveries WHERE edition_day = ? AND status = 'sent')`
-    ).bind(day, day, BULLETIN_AUDIO_PROFILE, day),
+    ).bind(day, day, profile, day),
     env.DB.prepare(
       'INSERT OR IGNORE INTO bulletin_audio (edition_day, chunk_index, part_index, pcm) VALUES (?, -1, 0, ?)'
-    ).bind(day, new TextEncoder().encode(BULLETIN_AUDIO_PROFILE).buffer),
+    ).bind(day, new TextEncoder().encode(profile).buffer),
   ]);
 
-  const stories = edition.script.split(/\n\s*\n/).map((text) => text.trim()).filter(Boolean);
-  const chunks = stories.flatMap((story, index) => chunkText(story, 330).map((text) => ({ text, story: index })));
+  const chunks = dialogue ? chunkBulletinDialogue(dialogue.sections)
+    : edition.script.split(/\n\s*\n/).map((text) => text.trim()).filter(Boolean)
+      .flatMap((story, index) => chunkText(story, 330).map((text) => ({ text, story: index })));
   const progress = await env.DB.prepare(
     'SELECT COUNT(DISTINCT chunk_index) AS chunks FROM bulletin_audio WHERE edition_day = ? AND chunk_index >= 0'
   ).bind(day).first<{ chunks: number }>();
   const next = progress?.chunks ?? 0;
   if (next < chunks.length) {
-    const reserve = createModelQuotaGuard(env.DB, env.GEMINI_LIVE_QUOTAS);
+    const chunk = chunks[next];
     let raw: Uint8Array | null;
     try {
-      raw = await synthesizeChunk(chunks[next].text, env.GEMINI_API_KEY, reserve);
+      raw = 'turns' in chunk
+        ? await synthesizeBulletinDialogue(chunk.turns, env.GEMINI_API_KEY, createModelCooldownGuard(env.DB))
+        : await synthesizeChunk(chunk.text, env.GEMINI_API_KEY, createModelQuotaGuard(env.DB, env.GEMINI_LIVE_QUOTAS));
     } catch (error) {
-      if (reserve && isModelQuotaDeferral(error)) return;
+      if (isModelQuotaDeferral(error)) return;
       throw error;
     }
     if (!raw || raw.length < 4) {

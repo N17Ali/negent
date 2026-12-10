@@ -38,7 +38,10 @@ it('processes one queued story on an even minute outside the bulletin window', a
   expect(processTranslation).not.toHaveBeenCalled();
 });
 
-vi.mock('../services/bulletin', () => ({ generateBulletinScript: vi.fn() }));
+vi.mock('../services/bulletin', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../services/bulletin')>(),
+  generateBulletinScript: vi.fn(),
+}));
 afterEach(() => {
   vi.useRealTimers();
   vi.clearAllMocks();
@@ -100,10 +103,11 @@ it.each([1, 3])('handles model overload on bulletin attempt %i', async (attempts
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-12-03T05:00:00Z'));
   const claimedAt = '2026-12-03 05:00:00';
-  const save = vi.fn().mockReturnValue({ run: vi.fn().mockResolvedValue(undefined) });
+  const save = vi.fn<(script: string, day: string, claimedAt: string) => unknown>()
+    .mockReturnValue({ run: vi.fn().mockResolvedValue(undefined) });
   const prepare = vi.fn((sql: string) => ({
     bind: sql.startsWith('UPDATE') ? save : () => ({
-      all: async () => ({ results: [{ id: 12, summaryFa: 'خلاصه خبر' }] }),
+      all: async () => ({ results: [{ id: 12, title: 'Valve news', summaryFa: 'خلاصه خبر' }] }),
       first: async () => ({ claimed_at: claimedAt, attempts }),
     }),
   }));
@@ -112,7 +116,10 @@ it.each([1, 3])('handles model overload on bulletin attempt %i', async (attempts
 
   await expect(prepareBulletin(env)).resolves.toBeUndefined();
   if (attempts === 1) expect(save).not.toHaveBeenCalled();
-  else expect(save).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('خلاصه خبر'), '2026-12-03', claimedAt);
+  else {
+    expect(save).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('خلاصه خبر'), '2026-12-03', claimedAt);
+    expect(JSON.parse(save.mock.calls[0][0])).toMatchObject({ model: null });
+  }
 });
 
 it('uses a fixed Tehran edition cutoff and generates the script only once', async () => {
@@ -128,7 +135,11 @@ it('uses a fixed Tehran edition cutoff and generates the script only once', asyn
     bind: sql.startsWith('SELECT') ? select : sql.startsWith('INSERT') ? claimBind : save,
   }));
   const env = { DB: { prepare }, GEMINI_API_KEY: 'test' } as unknown as Env;
-  vi.mocked(generateBulletinScript).mockResolvedValue('متن بولتن');
+  const script = {
+    model: 'gemini-4-hydrogen',
+    sections: [[{ speaker: 'presenter' as const, text: 'متن بولتن' }]],
+  };
+  vi.mocked(generateBulletinScript).mockResolvedValue(script);
 
   await prepareBulletin(env);
   await prepareBulletin(env);
@@ -136,5 +147,5 @@ it('uses a fixed Tehran edition cutoff and generates the script only once', asyn
   expect(select).toHaveBeenCalledWith('2026-12-03 04:45:00', '2026-12-03 04:45:00', expect.any(Number));
   expect(claimBind).toHaveBeenCalledWith('2026-12-03', '2026-12-03 04:45:00', '[12]');
   expect(generateBulletinScript).toHaveBeenCalledExactlyOnceWith([story], 'test', expect.any(Function));
-  expect(save).toHaveBeenCalledWith('متن بولتن', '2026-12-03', '2026-12-03 04:46:00');
+  expect(save).toHaveBeenCalledWith(JSON.stringify(script), '2026-12-03', '2026-12-03 04:46:00');
 });

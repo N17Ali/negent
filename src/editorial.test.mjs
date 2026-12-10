@@ -130,6 +130,50 @@ it('sends and checkpoints a large bulletin as separate MP3 uploads', () => {
   ], status: 'sent' });
 });
 
+it('sends bulletin dialogue to speech synthesis with separate voices and no spoken directions', () => {
+  const result = run(`
+    import { runBackgroundJobs } from './src/cron/bulletin';
+    const day = '2026-12-10';
+    const script = { model: 'gemini-4-hydrogen', sections: [
+      [{ speaker: 'presenter', text: 'Valve چه خبری داده؟' },
+       { speaker: 'commentator', text: 'اطلاعیه به Portal 2 مربوط می‌شود.' }],
+      [{ speaker: 'presenter', text: 'روزتون بخیر.' }],
+    ] };
+    sqlite.exec("INSERT INTO subscribers (chat_id, is_admin) VALUES (1, 1)");
+    sqlite.query("INSERT INTO bulletin_editions (edition_day, cutoff_at, story_ids, script) VALUES (?, ?, '[]', ?)")
+      .run(day, day + ' 04:45:00', JSON.stringify(script));
+    const calls = [];
+    globalThis.fetch = async (target, options) => {
+      if (new URL(target).hostname === 'api.telegram.org') {
+        calls.push({ upload: options.body.get('audio').size });
+        return Response.json({ result: { message_id: 24 } });
+      }
+      const request = JSON.parse(options.body);
+      calls.push(request);
+      return Response.json({ status: 'completed', steps: [{ type: 'model_output',
+        content: [{ type: 'audio', data: Buffer.alloc(48000).toString('base64') }] }] });
+    };
+    for (let minute = 30; minute < 33; minute++) {
+      await runBackgroundJobs(env, false, Date.parse(day + 'T05:' + minute + ':00Z'));
+    }
+    report(JSON.stringify({ calls, status: sqlite.query('SELECT status FROM bulletin_deliveries').get().status }));
+  `);
+  expect(result.calls).toHaveLength(3);
+  const [dialogue, closing, telegram] = result.calls;
+  expect(dialogue.model).toBe('gemini-3.8-flash-lite-tts');
+  expect(dialogue.response_format).toEqual({ type: 'audio', mime_type: 'audio/l16', sample_rate: 24000 });
+  expect(dialogue.generation_config.speech_config.speakers).toEqual([
+    { speaker: 'presenter', voice: 'Charon' }, { speaker: 'commentator', voice: 'Kore' },
+  ]);
+  expect(dialogue.input[0].content.map(({ text }) => text)).toEqual([
+    'Valve چه خبری داده؟', 'اطلاعیه به Portal 2 مربوط می‌شود.',
+  ]);
+  expect(dialogue.input[0].content[0].annotations[0].style).toContain('/vælv/');
+  expect(closing.generation_config.speech_config).toEqual([{ voice: 'Charon' }]);
+  expect(telegram.upload).toBeGreaterThan(0);
+  expect(result.status).toBe('sent');
+});
+
 it('reviews the Fluent Bit case study, rejects a narrow tutorial, translates once, and routes both news types into the bulletin', () => {
   const result = run(`
     import { selectEditorial, prepareNews, deliverNews } from './src/cron/editorial';
@@ -164,8 +208,12 @@ it('reviews the Fluent Bit case study, rejects a narrow tutorial, translates onc
         { eventKey: 'inference-limits-double', summary: 'سقف استفاده از همهٔ نقاط دسترسی استنتاج امروز دو برابر شده است.' },
         { eventKey: 'transcription-model-update', summary: 'مدل جدید تبدیل گفتار به متن خطای کمتری دارد و حافظهٔ کمتری مصرف می‌کند.' },
       ] });
-      if (model === 'gemini-4-hydrogen') return Response.json({
-        candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'سقف استفاده بیشتر شد. مدل جدید تبدیل گفتار بهتر شد.' }] } }],
+      if (model === 'gemini-4-hydrogen') return answer({
+        sections: [[
+          { speaker: 'presenter', text: 'سقف استفاده بیشتر شد.' },
+          { speaker: 'commentator', text: 'مدل جدید تبدیل گفتار بهتر شد.' },
+          { speaker: 'presenter', text: 'روزتون بخیر.' },
+        ]],
       });
       const content = JSON.parse(requestText);
       const feature = { id: 1, route: 'feature', reason: 'علت پنهان مصرف زیاد پردازنده', evidence: proof, surprise: 5, mechanism: 5, transfer: 5 };
@@ -197,6 +245,7 @@ it('reviews the Fluent Bit case study, rejects a narrow tutorial, translates onc
   expect(result.confirmed).toBe(1);
   expect(result.sends[0]).toMatchObject({ telegram: 'sendMessage', text: expect.stringContaining('سقف استفاده') });
   expect(JSON.parse(result.bulletin.story_ids)).toEqual(['inference-limits-double', 'transcription-model-update']);
+  expect(JSON.parse(result.bulletin.script).model).toBe('gemini-4-hydrogen');
   expect(result.bulletin.script).toContain('سقف استفاده');
   expect(result.bulletin.script).toContain('مدل جدید تبدیل گفتار');
 });
